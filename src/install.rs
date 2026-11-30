@@ -389,6 +389,36 @@ fn write_skill_folders(
     Ok(count)
 }
 
+/// Reads a JSON config that `ap init` is about to merge into.
+///
+/// A missing file yields an empty object. A file that exists but cannot be read, is not
+/// strict JSON (e.g. JSONC comments or trailing commas, which VS Code allows) or whose top
+/// level is not an object is reported as an error so callers leave it untouched instead of
+/// overwriting the user's other settings with a fresh `{}`.
+fn read_json_object_config(path: &Path) -> Result<Value, String> {
+    if !path.exists() {
+        return Ok(json!({}));
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("could not read it ({e})"))?;
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let val: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("it is not strict JSON ({e})"))?;
+    if val.is_object() {
+        Ok(val)
+    } else {
+        Err("its top level is not a JSON object".to_string())
+    }
+}
+
+fn skipped_json_config(path: &Path, reason: &str) -> String {
+    format!(
+        "{} (left unchanged because {reason}; add the agent-primitives entry by hand)",
+        posix(path)
+    )
+}
+
 fn merge_claude_or_codex_hooks(
     settings_path: &Path,
     ap_bin_posix: &str,
@@ -396,17 +426,12 @@ fn merge_claude_or_codex_hooks(
     include_precompact: bool,
 ) -> String {
     let sel: HashSet<&str> = selected.iter().copied().collect();
-    let mut data: Value = if settings_path.exists() {
-        let _ = fs::copy(settings_path, settings_path.with_extension("json.bak"));
-        fs::read_to_string(settings_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
+    let mut data: Value = match read_json_object_config(settings_path) {
+        Ok(v) => v,
+        Err(reason) => return skipped_json_config(settings_path, &reason),
     };
-    if !data.is_object() {
-        data = json!({});
+    if settings_path.exists() {
+        let _ = fs::copy(settings_path, settings_path.with_extension("json.bak"));
     }
     let hooks_obj = data
         .as_object_mut()
@@ -553,17 +578,12 @@ fn merge_antigravity_hooks(
     if !want_guard && !want_splice {
         return None;
     }
-    let mut data: Value = if hooks_path.exists() {
-        let _ = fs::copy(hooks_path, hooks_path.with_extension("json.bak"));
-        fs::read_to_string(hooks_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
+    let mut data: Value = match read_json_object_config(hooks_path) {
+        Ok(v) => v,
+        Err(reason) => return Some(skipped_json_config(hooks_path, &reason)),
     };
-    if !data.is_object() {
-        data = json!({});
+    if hooks_path.exists() {
+        let _ = fs::copy(hooks_path, hooks_path.with_extension("json.bak"));
     }
     let mut entry = serde_json::Map::new();
     entry.insert("enabled".to_string(), json!(true));
@@ -659,17 +679,10 @@ fn mcp_args_for_profile(mcp_profile: &str) -> Vec<&'static str> {
 }
 
 fn merge_opencode_mcp(cfg_path: &Path, ap_bin_posix: &str, mcp_profile: &str) -> String {
-    let mut data: Value = if cfg_path.exists() {
-        fs::read_to_string(cfg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
+    let mut data: Value = match read_json_object_config(cfg_path) {
+        Ok(v) => v,
+        Err(reason) => return skipped_json_config(cfg_path, &reason),
     };
-    if !data.is_object() {
-        data = json!({});
-    }
     let obj = data.as_object_mut().unwrap();
     obj.entry("$schema")
         .or_insert_with(|| json!("https://opencode.ai/config.json"));
@@ -941,17 +954,10 @@ fn extract_mcp_profile_from_toml(cfg_path: &Path) -> Option<&'static str> {
 }
 
 fn merge_claude_mcp_json(cfg_path: &Path, ap_bin_posix: &str, mcp_profile: &str) -> String {
-    let mut data: Value = if cfg_path.exists() {
-        fs::read_to_string(cfg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
+    let mut data: Value = match read_json_object_config(cfg_path) {
+        Ok(v) => v,
+        Err(reason) => return skipped_json_config(cfg_path, &reason),
     };
-    if !data.is_object() {
-        data = json!({});
-    }
     let servers = data
         .as_object_mut()
         .unwrap()
@@ -987,17 +993,10 @@ fn merge_mcp_servers_json(
     include_trust: bool,
     mcp_profile: &str,
 ) -> String {
-    let mut data: Value = if cfg_path.exists() {
-        fs::read_to_string(cfg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
+    let mut data: Value = match read_json_object_config(cfg_path) {
+        Ok(v) => v,
+        Err(reason) => return skipped_json_config(cfg_path, &reason),
     };
-    if !data.is_object() {
-        data = json!({});
-    }
     let servers = data
         .as_object_mut()
         .unwrap()
@@ -1060,17 +1059,10 @@ fn remove_mcp_servers_json(cfg_path: &Path) {
 }
 
 fn merge_pi_mcp(cfg_path: &Path, ap_bin_posix: &str, mcp_profile: &str) -> String {
-    let mut data: Value = if cfg_path.exists() {
-        fs::read_to_string(cfg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
+    let mut data: Value = match read_json_object_config(cfg_path) {
+        Ok(v) => v,
+        Err(reason) => return skipped_json_config(cfg_path, &reason),
     };
-    if !data.is_object() {
-        data = json!({});
-    }
     let servers = data
         .as_object_mut()
         .unwrap()
@@ -1126,17 +1118,10 @@ fn remove_pi_accelerator_extension(ext_dir: &Path) {
 }
 
 fn merge_vscode_mcp(cfg_path: &Path, ap_bin_posix: &str, mcp_profile: &str) -> String {
-    let mut data: Value = if cfg_path.exists() {
-        fs::read_to_string(cfg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
+    let mut data: Value = match read_json_object_config(cfg_path) {
+        Ok(v) => v,
+        Err(reason) => return skipped_json_config(cfg_path, &reason),
     };
-    if !data.is_object() {
-        data = json!({});
-    }
     let servers = data
         .as_object_mut()
         .unwrap()
@@ -3964,5 +3949,35 @@ console.log(JSON.stringify(emittedApInvocations));
             String::from_utf8_lossy(&chk.stdout),
             String::from_utf8_lossy(&chk.stderr)
         );
+    }
+
+    #[test]
+    fn json_config_merge_leaves_unparseable_files_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("mcp.json");
+        let jsonc =
+            "{\n  // my servers\n  \"servers\": { \"other\": { \"command\": \"x\" } },\n}\n";
+        fs::write(&cfg, jsonc).unwrap();
+
+        let msg = merge_vscode_mcp(&cfg, "/usr/local/bin/ap", "full");
+        assert!(msg.contains("left unchanged"), "{msg}");
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), jsonc);
+
+        let arr = dir.path().join("settings.json");
+        fs::write(&arr, "[1, 2]").unwrap();
+        let msg = merge_mcp_servers_json(&arr, "/usr/local/bin/ap", false, "full");
+        assert!(msg.contains("left unchanged"), "{msg}");
+        assert_eq!(fs::read_to_string(&arr).unwrap(), "[1, 2]");
+    }
+
+    #[test]
+    fn json_config_merge_keeps_existing_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("mcp.json");
+        fs::write(&cfg, "{\"mcpServers\":{\"other\":{\"command\":\"x\"}}}").unwrap();
+        merge_mcp_servers_json(&cfg, "/usr/local/bin/ap", false, "full");
+        let v: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert!(v["mcpServers"]["other"].is_object());
+        assert!(v["mcpServers"]["agent-primitives"].is_object());
     }
 }
