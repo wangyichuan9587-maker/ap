@@ -2787,7 +2787,13 @@ pub(crate) fn collect_js_surface_into(
             }
             end_rel
         } else {
-            raw_win.len().min(180)
+            // Round down to a char boundary: byte 180 can fall inside a multi-byte
+            // character (e.g. Chinese text in the window), and slicing there panics.
+            let mut end = raw_win.len().min(180);
+            while !raw_win.is_char_boundary(end) {
+                end -= 1;
+            }
+            end
         };
         let win = &raw_win[..bounded_len];
         let kind_s = m.as_str().trim();
@@ -5201,6 +5207,16 @@ pub fn query_json_or_structured(text: &str, ext: &str, expr: &str) -> Result<Str
 #[cfg(test)]
 mod inspect_tests {
     use super::*;
+
+    #[test]
+    fn js_ipc_sink_window_does_not_split_multibyte_chars() {
+        // No `{` after the match, so the window is capped at 180 bytes; with 3-byte
+        // CJK chars after the 17-byte `ipcRenderer.send(` that cap lands mid-char.
+        let text = format!("ipcRenderer.send({});\n", "中".repeat(200));
+        let mut acc = JsSurfaceData::default();
+        collect_js_surface_into(&text, Some("preload.js"), None, &mut acc);
+        assert_eq!(acc.local_ipc_sinks.len(), 1);
+    }
 
     #[test]
     fn decodes_nested_raw_protobuf_wire_message() {
