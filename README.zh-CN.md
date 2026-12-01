@@ -44,10 +44,10 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 | AI `<thinking>` 真实卡点 | 没装 `ap` 时为什么会越干越乱？ | `ap` 怎么自动铺平？（完整命令清单见 [实战手册](./docs/PLAYBOOK.zh-CN.md)） |
 | :--- | :--- | :--- |
 | **1. 复杂代码、办公文档与二进制精准读写搜**<br>*(AST 结构匹配、Office、PE/ELF、前端)* | 缺 Python/`pefile` 读不了文档和二进制，传统 `grep` 搜出大量注释/字符串/单测噪音，或被 GNU `grep -rn` 卡死。 | **`ap ls` / `ap read` / `ap search` / `ap query`**：限深列目录 `ap ls`；Markdown `--section`/`--around`/AST `--symbol`/C++ `--outline` 与 12 文件批读；`--ast` 元变量/节点结构搜索（`fetch($URL, $$$)`、`$X == $X`）及 `-o`/`-u`/`--no-filename`/`-F`/`--include`/`--code-only --no-tests` 去噪；PE·ELF·Java·.NET·Protobuf 与 JS `--routes`/`--jwt`/`--secrets`；免 Python SQL。 |
-| **2. 开局盲猜、依赖环与死代码清剿**<br>*(定向、依赖图、孤立模块、HTTP/WS)* | 面对多文件客诉靠 `ls`/`rg` 盲搜，看不出跨文件入站/出站依赖与循环依赖，且难以识别孤立文件与幽灵导出。 | **`ap atlas` + `ap probe`**：`<15 ms` 全局骨架图、`<40 ms` `atlas deps --dead`（出站导入/多跳引用/循环依赖 + 孤立模块与未用符号）、`<60 ms` 9 轴表面图、`<25 ms` 故障定位、`atlas changes` 精选单测，及 CDP/HTTP/WS 鉴权。 |
-| **3. 安全创造、多 Hunk 补丁与命名检查点**<br>*(Codex Diff、AST 重写与差异回滚)* | 全局替换误伤注释/字符串，多 Hunk Diff 撞重复代码块失配，或实验前缺少命名快照与 Diff 核验。 | **`ap splice` + `ap undo`**：兼容 `*** Begin Patch`、Unified Diff 行窗消歧（`@@ -L,C`）与 `@L`/弯引号自愈，Tree-sitter `rename` 与 `rewrite`（`, $$$ARGS` 自动消去），6 语言预检、`<5 ms` Hook，及 `ap undo --save/--diff/--keep`。 |
+| **2. 开局盲猜、守卫不对称与接口/Win32 质检**<br>*(定向、依赖图、HTTP 角色/HAR、WS、Win32)* | 面对多文件客诉靠 `ls`/`rg` 盲搜，漏看守卫不对称、循环依赖与死代码，或手写 HTTP/WS/CDP/Win32 探测脚本。 | **`ap atlas` + `ap probe`**：`<15 ms` 全局骨架图、`<40 ms` `atlas deps --dead`、`atlas variants` 守卫不对称扫描、`<60 ms` 9 轴表面图、并行 `impact`/`trace`/`changes`，及 `http --roles-matrix/--flow/--from-har`、`ws --replay-har`、`cdp --export-role` 与 `win --all`。 |
+| **3. 安全创造、多 Hunk 补丁与命名检查点**<br>*(Codex Diff、AST 重写与差异回滚)* | 全局替换误伤注释/字符串，多 Hunk Diff 撞重复代码块失配，或改码丢失 BOM/CRLF/文件权限、缺少命名快照。 | **`ap splice` + `ap undo`**：兼容 `*** Begin Patch`、Unified Diff 行窗消歧（`@@ -L,C`）与 `@L`/弯引号自愈，Tree-sitter `rename`/`rewrite`/`INSERT_AFTER`/`DELETE_SYMBOL`，UTF-8/16 BOM 与权限位保留，6 语言预检、`<5 ms` Hook，及 `ap undo --save/--diff/--keep`。 |
 | **4. 终端水土不服、慢搜索与死循环**<br>*(Windows/Mac Shell 与编译噪音)* | 撞上 **`528+` 次 OS/Shell 崩溃**（GBK/BOM、PS `&&`/`$_` 剥离、`rg` 报错、`dir /b`、`sed -n`、`head`/`tail -n`、`Select-String`、`Get-Content`、`Get-ChildItem`）、慢 `grep` 与构建刷屏。 | **`ap exec` + `ap sieve` + `ap guard`**：透明自愈 UTF-8、`curl.exe`、PS `$var`、`dir /b`/`Get-ChildItem -> ap ls`、`Get-Content`/`sed -n`/`head`/`tail -n -> ap read`、`Select-String`/`grep -rhoE -> ap search`、`rg -F`，单错脱水 **-98.8%** 及 `3x` 熔断。 |
-| **5. 深度门禁、防泄密清洗与 API 变更哨兵**<br>*(六重质检、供应链审计、凭据/注入洗净)* | 全量 MCP 空烧 **11k+ Token**，遗漏恶意 `postinstall`/锁文件漂移/未锁版本 `npx` MCP、工具输出夹带密钥或间接提示词注入，或中途打穿 KV-Cache。 | **MCP（`--profile full\|core\|deferred`）** + **`ap guard scrub`** / `--scrub`（密钥脱敏 + 注入去毒）+ **`ap guard sec`** + **`ap guard diff`** + **`ap guard verify --deep`** + **`ap pi`**。 |
+| **5. 深度门禁、结构化证据记忆与 Pi 缓存**<br>*(六重质检、AI 表面、IOSM 记忆、22 项 Pi 补丁)* | 全量 MCP 空烧 **11k+ Token**，遗漏供应链/AI 信任边界风险、`/compact` 后遗忘已验证与已证伪假设，或中途打穿 KV-Cache。 | **MCP（`--profile full\|core\|deferred`）** + **`ap guard scrub`/`ai-surface`/`sec`/`diff`/`verify --deep`** + **`ap baton observe/hypothesis/revise/graph/promote`** + **`ap recall match/sync/feedback`** + **`ap pi`（22 项补丁）**。 |
 
 ---
 
@@ -58,7 +58,7 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 |  3. 按需适配层（按当前使用的 Agent 框架 x 模型家族按需装配）         |
 |     - 宿主接线与 MCP 档位：`ap init -a <harness>` / `--mcp-profile` |
 |     - 声明式档位管理：`ap profile show|set|recommend|reset`        |
-|     - 可选运行时补丁包：`ap pi patch`（14 项 Pi 运行时增强）        |
+|     - 可选运行时补丁包：`ap pi patch`（22 项 Pi 运行时增强）        |
 |     - 模型特性经济学：KV-Cache 续热、快模型脱水阈值与 Schema 裁剪   |
 +-------------------------------------------------------------------+
 |  2. 实证驱动层：各家 Harness 与模型的真实运行过程日志                |

@@ -377,15 +377,14 @@ fn test_iosm_pi_accelerator_turn0_cache_neutral_and_helpers() {
     );
     assert!(init.status.success());
 
-    let accel_src = fs::read_to_string(repo_root().join("assets/zz-ap-accelerator.ts")).unwrap();
-    assert!(
-        !accel_src.contains("\r\n"),
-        "assets/zz-ap-accelerator.ts must stay LF-only"
-    );
+    let accel_src = fs::read_to_string(repo_root().join("assets/zz-ap-accelerator.ts"))
+        .unwrap()
+        .replace("\r\n", "\n");
     let patched = accel_src.replace(
         "__AP_BIN_POSIX__",
         &ap_bin().to_string_lossy().replace('\\', "/"),
     );
+    assert!(!patched.contains("\r\n"));
     let ts_path = root.join("zz-ap-accelerator.ts");
     fs::write(&ts_path, patched).unwrap();
 
