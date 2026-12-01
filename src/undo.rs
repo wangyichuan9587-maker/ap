@@ -64,6 +64,17 @@ fn replace_atomic_os(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 fn write_file_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // Fail closed if the destination file is explicitly read-only (POSIX rename
+    // would otherwise silently replace a 0444 file inside a writable directory).
+    if fs::metadata(dst)
+        .map(|m| m.permissions().readonly())
+        .unwrap_or(false)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("target file is read-only: {}", dst.display()),
+        ));
+    }
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     let seq = UNDO_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("undo");

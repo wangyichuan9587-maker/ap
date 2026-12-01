@@ -2296,6 +2296,16 @@ fn build_shell_command(raw_cmd: &str) -> (Command, Vec<&'static str>) {
     }
     #[cfg(not(windows))]
     {
+        if let Some(fast_du) = try_accelerate_du_summary(raw_cmd) {
+            let mut c = Command::new("sh");
+            c.args(["-c", &fast_du]);
+            return (c, vec!["du-summary->ap-ls"]);
+        }
+        if let Some(fast_grep_pipe) = try_accelerate_grep_pipeline(raw_cmd) {
+            let mut c = Command::new("sh");
+            c.args(["-c", &fast_grep_pipe]);
+            return (c, vec!["grep-pipe->ap-search"]);
+        }
         if let Some(fast_search) = try_accelerate_slow_grep(raw_cmd) {
             let mut c = Command::new("sh");
             c.args(["-c", &fast_search]);
