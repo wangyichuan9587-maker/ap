@@ -435,12 +435,13 @@ pub fn find_unquoted_space_prefixes(bin_path: &str) -> Vec<(String, String)> {
     for (idx, ch) in norm_exe.char_indices() {
         if ch == ' ' && idx > 2 {
             let prefix = &norm_exe[..idx];
-            if prefix.contains('\\') {
+            if let Some(slash) = prefix.rfind('\\') {
                 let cand = format!("{prefix}.exe");
-                let parent = std::path::Path::new(&cand)
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
+                let parent = if slash == 2 && cand.as_bytes().get(1) == Some(&b':') {
+                    cand[..=slash].to_string()
+                } else {
+                    cand[..slash].to_string()
+                };
                 if !parent.is_empty() {
                     out.push((cand, parent));
                 }
