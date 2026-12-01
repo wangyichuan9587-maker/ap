@@ -3776,16 +3776,21 @@ if (process.platform === "win32") {{
     const commentPsRes = runGitBash(healedCommentPs);
     assert.strictEqual(commentPsRes.status, 42, `live PS -File # comment must preserve exit 42, got ${{commentPsRes.status}}`);
 
+    const hasRg = runGitBash("command -v rg >/dev/null 2>&1").status === 0;
     const healedRil = healCommand(`cd "${{DIR}}" && grep -ril "ERROR" --include=*.log --include=*.md . 2>/dev/null | grep -v missing_tag`, "bash");
     assert.ok(healedRil && healedRil.includes("rg -l -i") && healedRil.includes("-g '*.log'") && healedRil.includes("-g '*.md'"));
-    const rilRes = runGitBash(healedRil);
-    assert.strictEqual(rilRes.status, 0, `live healed grep -ril failed: rc=${{rilRes.status}} err=${{rilRes.stderr}}`);
+    if (hasRg) {{
+      const rilRes = runGitBash(healedRil);
+      assert.strictEqual(rilRes.status, 0, `live healed grep -ril failed: rc=${{rilRes.status}} err=${{rilRes.stderr}}`);
+    }}
 
     const healedRightOnly = healCommand(`grep -o -E 'ERROR.{{0,2400}}' "${{FILE}}" | head -c 2600`, "bash");
     assert.ok(healedRightOnly && healedRightOnly.startsWith("rg -a --no-ignore -o 'ERROR.{{0,2400}}'"), `right-only grep -o -E must accelerate to rg: ${{healedRightOnly}}`);
-    const rightOnlyRes = runGitBash(healedRightOnly);
-    assert.strictEqual(rightOnlyRes.status, 0, `live healed right-only grep -o -E failed: rc=${{rightOnlyRes.status}} err=${{rightOnlyRes.stderr}}`);
-    assert.ok((rightOnlyRes.stdout || "").includes("ERROR"));
+    if (hasRg) {{
+      const rightOnlyRes = runGitBash(healedRightOnly);
+      assert.strictEqual(rightOnlyRes.status, 0, `live healed right-only grep -o -E failed: rc=${{rightOnlyRes.status}} err=${{rightOnlyRes.stderr}}`);
+      assert.ok((rightOnlyRes.stdout || "").includes("ERROR"));
+    }}
   }}
 }}
 

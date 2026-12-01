@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -7,6 +8,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use crate::smoke::run_cmd_with_timeout;
 
 fn unescape_payload(s: &str) -> Vec<u8> {
@@ -918,7 +920,7 @@ try{{$s.Close();$c.Close()}}catch{{}}; \
                 }
             }
         }
-        crate::smoke::kill_process_tree(&mut child);
+        crate::smoke::kill_process_tree(child);
         Ok(json!({
             "accepted": accepted,
             "status_line": status_line,
