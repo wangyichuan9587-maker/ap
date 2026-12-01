@@ -3942,14 +3942,23 @@ console.log(JSON.stringify(emittedApInvocations));
             asset_path.is_file(),
             "assets/zz-ap-accelerator.ts must exist"
         );
+        // Use dynamic ESM import instead of `--check`: Node v24's `checkSyntax`
+        // skips TypeScript type stripping on `import type { ... }` under `--check`,
+        // whereas `import()` exercises full TS type stripping across Node 22-24+.
         let chk = std::process::Command::new("node")
-            .args(["--experimental-strip-types", "--no-warnings", "--check"])
+            .args([
+                "--experimental-strip-types",
+                "--no-warnings",
+                "--input-type=module",
+                "-e",
+                r#"import { pathToFileURL } from "node:url"; const m = await import(pathToFileURL(process.argv[1]).href); if (typeof m.default !== "function") throw new Error("missing default export");"#,
+            ])
             .arg(&asset_path)
             .output()
             .unwrap();
         assert!(
             chk.status.success(),
-            "node --experimental-strip-types --check failed on {}:\nstdout={}\nstderr={}",
+            "node --experimental-strip-types import failed on {}:\nstdout={}\nstderr={}",
             asset_path.display(),
             String::from_utf8_lossy(&chk.stdout),
             String::from_utf8_lossy(&chk.stderr)
