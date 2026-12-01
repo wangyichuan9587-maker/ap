@@ -618,47 +618,63 @@ fn mcp_tools_schema() -> Value {
         }),
         json!({
             "name": "ap_baton",
-            "description": "Compaction-proof task state & cross-agent handoff capsule (<500 tokens) with automatic fact/HEAD drift detection on `resume`: `resume`, `set` (goal/constraints/next), `fact` (verified ground truth), `deadend` (falsified approach), `checkpoint`, or `clear`.",
+            "description": "Compaction-proof task state & investigation graph (<500 tok): resume|set|fact|deadend|checkpoint|clear|observe|hypothesis|revise|graph|promote.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "description": "'resume', 'set', 'fact', 'deadend', 'checkpoint', or 'clear'" },
-                    "cwd": { "type": "string", "description": "Workspace directory (default: '.')" },
-                    "goal": { "type": "string", "description": "Task goal for `set`" },
-                    "constraints": { "type": "array", "items": { "type": "string" }, "description": "Constraint list for `set`" },
-                    "next": { "type": "string", "description": "Immediate next action for `set`" },
-                    "text": { "type": "string", "description": "Fact or deadend statement" },
-                    "ref": { "type": "string", "description": "Optional file:line reference for `fact`" },
-                    "reason": { "type": "string", "description": "Optional failure reason for `deadend`" },
-                    "note": { "type": "string", "description": "Optional checkpoint note" }
+                    "action": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "goal": { "type": "string" },
+                    "constraints": { "type": "array", "items": { "type": "string" } },
+                    "next": { "type": "string" },
+                    "text": { "type": "string" },
+                    "ref": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "note": { "type": "string" },
+                    "id": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "status": { "type": "string" },
+                    "evidence": { "type": "string" },
+                    "constraint": { "type": "string" },
+                    "check_drift": { "type": "boolean" },
+                    "with_graph": { "type": "boolean" },
+                    "max_tokens": { "type": "integer" },
+                    "store": { "type": "string" },
+                    "scope": { "type": "string" },
+                    "only": { "type": "string" }
                 },
                 "required": ["action"]
             }
         }),
         json!({
             "name": "ap_recall",
-            "description": "Sub-ms SQLite FTS5/BM25 micro-memory vault with scope/weight, custom `--store`, file-hash provenance & incremental doc `sync`: `match`, `add`, `sync`, `stats`, or `verify`.",
+            "description": "Sub-ms SQLite FTS5 micro-memory vault with feedback & baton sync: match|add|sync|feedback|sync_baton|stats|verify.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "description": "'match', 'add', 'sync', 'stats', or 'verify'" },
-                    "cwd": { "type": "string", "description": "Workspace directory (default: '.')" },
-                    "store": { "type": "string", "description": "Optional custom SQLite vault path" },
-                    "scope": { "type": "string", "description": "Optional comma-separated scope tags for add/match/sync isolation" },
-                    "weight": { "type": "number", "description": "Optional ranking weight multiplier (default: 1.0)" },
-                    "section": { "type": "string", "description": "Optional section/heading label for add" },
-                    "path": { "type": "string", "description": "Directory or file path for `sync`" },
-                    "glob": { "type": "string", "description": "Comma-separated filename globs for `sync` (e.g. '*.md,*.json')" },
-                    "prune": { "type": "boolean", "description": "Prune deleted files from vault during `sync`" },
-                    "query": { "type": "string", "description": "Task/command query for `match`" },
-                    "files": { "type": "string", "description": "Comma-separated active file paths for `match`" },
-                    "top": { "type": "integer", "description": "Max rules to retrieve (default: 3)" },
-                    "triggers": { "type": "string", "description": "Trigger keywords/globs for `add`" },
-                    "rule": { "type": "string", "description": "Concise actionable rule text for `add`" },
-                    "kind": { "type": "string", "description": "Rule category (default: 'gotcha'; use 'negative'/'deadend' for DO-NOT-REPEAT traps)" },
-                    "max_chars": { "type": "integer", "description": "Max total chars returned across matched rules (default: 0 = unlimited)" },
-                    "file": { "type": "string", "description": "Optional bound source file path for provenance hash tracking on `add`" },
-                    "prune_stale": { "type": "boolean", "description": "When true on `verify`, delete rules whose bound source_file was modified or deleted" }
+                    "action": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "store": { "type": "string" },
+                    "scope": { "type": "string" },
+                    "weight": { "type": "number" },
+                    "section": { "type": "string" },
+                    "path": { "type": "string" },
+                    "glob": { "type": "string" },
+                    "prune": { "type": "boolean" },
+                    "query": { "type": "string" },
+                    "files": { "type": "string" },
+                    "top": { "type": "integer" },
+                    "triggers": { "type": "string" },
+                    "rule": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "max_chars": { "type": "integer" },
+                    "file": { "type": "string" },
+                    "evidence": { "type": "string" },
+                    "constraint": { "type": "string" },
+                    "id": { "type": "string" },
+                    "outcome": { "type": "string" },
+                    "only": { "type": "string" },
+                    "prune_stale": { "type": "boolean" }
                 },
                 "required": ["action"]
             }
@@ -3328,11 +3344,17 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                 .to_ascii_lowercase();
             let cwd = args.get("cwd").and_then(Value::as_str);
             match action.as_str() {
-                "resume" => run_self_captured_in(
-                    cwd,
-                    &["baton".into(), "resume".into(), "--json".into()],
-                    None,
-                ),
+                "resume" => {
+                    let mut cli = vec!["baton".into(), "resume".into(), "--json".into()];
+                    if args.get("with_graph").and_then(Value::as_bool).unwrap_or(false) {
+                        cli.push("--with-graph".into());
+                    }
+                    if let Some(mt) = args.get("max_tokens").and_then(Value::as_u64) {
+                        cli.push("--max-tokens".into());
+                        cli.push(mt.to_string());
+                    }
+                    run_self_captured_in(cwd, &cli, None)
+                }
                 "set" => {
                     let mut cli = vec!["baton".into(), "set".into()];
                     if let Some(g) = args
@@ -3420,9 +3442,164 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                     run_self_captured_in(cwd, &cli, None)
                 }
                 "clear" => run_self_captured_in(cwd, &["baton".into(), "clear".into()], None),
+                "observe" => {
+                    let text = args
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if text.is_empty() {
+                        return (
+                            false,
+                            "Pass non-empty `text` for `ap_baton` action='observe'.".to_string(),
+                        );
+                    }
+                    let mut cli = vec!["baton".into(), "observe".into(), text.into(), "--json".into()];
+                    if let Some(k) = args
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        cli.push("--kind".into());
+                        cli.push(k.into());
+                    }
+                    if let Some(r) = args
+                        .get("ref")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        cli.push("--ref".into());
+                        cli.push(r.into());
+                    }
+                    if let Some(o) = args
+                        .get("owner")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        cli.push("--owner".into());
+                        cli.push(o.into());
+                    }
+                    run_self_captured_in(cwd, &cli, None)
+                }
+                "hypothesis" => {
+                    let text = args
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if text.is_empty() {
+                        return (
+                            false,
+                            "Pass non-empty `text` for `ap_baton` action='hypothesis'.".to_string(),
+                        );
+                    }
+                    let mut cli = vec![
+                        "baton".into(),
+                        "hypothesis".into(),
+                        text.into(),
+                        "--json".into(),
+                    ];
+                    for (k, flag) in [
+                        ("evidence", "--evidence"),
+                        ("assumptions", "--assumptions"),
+                        ("depends_on", "--depends-on"),
+                        ("triggers", "--triggers"),
+                    ] {
+                        if let Some(v) = args.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            cli.push(flag.into());
+                            cli.push(v.into());
+                        }
+                    }
+                    if let Some(fid) = args
+                        .get("frontier_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        cli.push("--frontier".into());
+                        cli.push(fid.into());
+                    }
+                    if let Some(conf) = args.get("confidence").and_then(Value::as_f64) {
+                        cli.push("--confidence".into());
+                        cli.push(conf.to_string());
+                    }
+                    if let Some(o) = args
+                        .get("owner")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        cli.push("--owner".into());
+                        cli.push(o.into());
+                    }
+                    if args.get("force").and_then(Value::as_bool).unwrap_or(false) {
+                        cli.push("--force".into());
+                    }
+                    run_self_captured_in(cwd, &cli, None)
+                }
+                "revise" => {
+                    let id = args.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                    if id.is_empty() {
+                        return (
+                            false,
+                            "Pass non-empty `id` for `ap_baton` action='revise'.".to_string(),
+                        );
+                    }
+                    let mut cli = vec!["baton".into(), "revise".into(), id.into(), "--json".into()];
+                    for (k, flag) in [
+                        ("status", "--status"),
+                        ("text", "--statement"),
+                        ("evidence", "--add-evidence"),
+                        ("rebuttals", "--add-rebuttal"),
+                        ("assumptions", "--add-assumption"),
+                        ("constraint", "--constraint"),
+                        ("reason", "--reason"),
+                    ] {
+                        if let Some(v) = args.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            cli.push(flag.into());
+                            cli.push(v.into());
+                        }
+                    }
+                    if let Some(conf) = args.get("confidence").and_then(Value::as_f64) {
+                        cli.push("--confidence".into());
+                        cli.push(conf.to_string());
+                    }
+                    run_self_captured_in(cwd, &cli, None)
+                }
+                "graph" => {
+                    let mut cli = vec!["baton".into(), "graph".into(), "--json".into()];
+                    if let Some(st) = args
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        cli.push("--status".into());
+                        cli.push(st.into());
+                    }
+                    if args
+                        .get("check_drift")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        cli.push("--check-drift".into());
+                    }
+                    if let Some(mt) = args.get("max_tokens").and_then(Value::as_u64) {
+                        cli.push("--max-tokens".into());
+                        cli.push(mt.to_string());
+                    }
+                    run_self_captured_in(cwd, &cli, None)
+                }
+                "promote" => {
+                    let mut cli = vec!["baton".into(), "promote".into(), "--json".into()];
+                    for (k, flag) in [("store", "--store"), ("scope", "--scope"), ("only", "--only")] {
+                        if let Some(v) = args.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            cli.push(flag.into());
+                            cli.push(v.into());
+                        }
+                    }
+                    run_self_captured_in(cwd, &cli, None)
+                }
                 _ => (
                     false,
-                    "Pass `action`: 'resume', 'set', 'fact', 'deadend', 'checkpoint', or 'clear'."
+                    "Pass `action`: 'resume', 'set', 'fact', 'deadend', 'checkpoint', 'clear', 'observe', 'hypothesis', 'revise', 'graph', or 'promote'."
                         .to_string(),
                 ),
             }
@@ -3487,6 +3664,24 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                     Err(e) => (false, format!("recall sync failed: {e}")),
                 };
             }
+            if action == "sync_baton" {
+                let baton_dir_opt = args
+                    .get("baton_dir")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::Path::new);
+                let scope = args.get("scope").and_then(Value::as_str).unwrap_or("");
+                let only = args
+                    .get("only")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("verified,falsified");
+                return match ap_recall::sync_baton_graph(&vp, cwd_p, baton_dir_opt, scope, only) {
+                    Ok(rep) => (true, serde_json::to_string_pretty(&rep).unwrap_or_default()),
+                    Err(e) => (false, format!("recall sync_baton failed: {e}")),
+                };
+            }
             let Ok(conn) = ap_recall::open_vault(&vp) else {
                 return (
                     false,
@@ -3516,8 +3711,34 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                         .filter(|s| !s.is_empty());
                     let max_chars =
                         args.get("max_chars").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    match ap_recall::match_rules_scoped(
-                        &conn, cwd_p, q, &file_list, top, kind_opt, scope_opt, max_chars,
+                    let budget_tokens =
+                        args.get("budget_tokens").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let eff_max_chars = if max_chars > 0 {
+                        max_chars
+                    } else if budget_tokens > 0 {
+                        budget_tokens * 4
+                    } else {
+                        0
+                    };
+                    let reserve_negative = args
+                        .get("reserve_negative")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize);
+                    let exclude_status = args
+                        .get("exclude_status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("obsolete");
+                    match ap_recall::match_rules_iosm(
+                        &conn,
+                        cwd_p,
+                        q,
+                        &file_list,
+                        top,
+                        kind_opt,
+                        scope_opt,
+                        eff_max_chars,
+                        reserve_negative,
+                        exclude_status,
                     ) {
                         Ok((hits, elapsed_ms)) => {
                             let negative_constraints: Vec<&ap_recall::RuleMatch> = hits
@@ -3581,7 +3802,10 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                     let scope = args.get("scope").and_then(Value::as_str).unwrap_or("");
                     let weight = args.get("weight").and_then(Value::as_f64).unwrap_or(1.0);
                     let section = args.get("section").and_then(Value::as_str).unwrap_or("");
-                    match ap_recall::add_rule_full(
+                    let evidence = args.get("evidence").and_then(Value::as_str).unwrap_or("");
+                    let constraint = args.get("constraint").and_then(Value::as_str).unwrap_or("");
+                    let assumptions = args.get("assumptions").and_then(Value::as_str).unwrap_or("");
+                    match ap_recall::add_rule_iosm(
                         &conn,
                         cwd_p,
                         triggers,
@@ -3591,6 +3815,9 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                         scope,
                         weight,
                         section,
+                        evidence,
+                        constraint,
+                        assumptions,
                     ) {
                         Ok(id) => (
                             true,
@@ -3619,13 +3846,33 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                         Err(e) => (false, format!("recall verify failed: {e}")),
                     }
                 }
+                "feedback" => {
+                    let id = args.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                    let outcome = args
+                        .get("outcome")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let note = args.get("note").and_then(Value::as_str).unwrap_or("");
+                    if id.is_empty() || outcome.is_empty() {
+                        return (
+                            false,
+                            "Pass non-empty `id` and `outcome` ('helpful'|'unhelpful'|'obsolete') for `ap_recall` action='feedback'."
+                                .to_string(),
+                        );
+                    }
+                    match ap_recall::record_feedback(&conn, id, outcome, note) {
+                        Ok(rep) => (true, serde_json::to_string_pretty(&rep).unwrap_or_default()),
+                        Err(e) => (false, format!("recall feedback failed: {e}")),
+                    }
+                }
                 "stats" => match ap_recall::compute_stats(&conn) {
                     Ok(st) => (true, serde_json::to_string_pretty(&st).unwrap_or_default()),
                     Err(e) => (false, format!("recall stats failed: {e}")),
                 },
                 _ => (
                     false,
-                    "Pass `action`: 'match', 'add', 'sync', 'stats', or 'verify' to `ap_recall`."
+                    "Pass `action`: 'match', 'add', 'sync', 'feedback', 'sync_baton', 'stats', or 'verify' to `ap_recall`."
                         .to_string(),
                 ),
             }

@@ -1,5 +1,6 @@
 pub mod coord;
 pub mod frontier;
+pub mod graph;
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -131,8 +132,92 @@ enum SubCmd {
         #[arg(long, default_value = "")]
         note: String,
     },
-    /// Emit compact <500-token handoff packet
+    /// Emit compact <500-token handoff packet (auto-includes .baton/graph.json when present)
     Resume {
+        #[arg(long)]
+        with_graph: bool,
+        #[arg(long, default_value_t = 480)]
+        max_tokens: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record an immutable, addressable EvidenceNode observation in .baton/graph.json
+    Observe {
+        summary: String,
+        #[arg(long, default_value = "cmd")]
+        kind: String,
+        #[arg(long = "ref", default_value = "")]
+        reference: String,
+        #[arg(long)]
+        exit_code: Option<i32>,
+        #[arg(long, default_value = "")]
+        owner: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a revisioned Hypothesis ClaimNode (checks dead-end collisions against falsified paths)
+    Hypothesis {
+        statement: String,
+        #[arg(long = "evidence")]
+        evidence: Vec<String>,
+        #[arg(long = "assumptions")]
+        assumptions: Vec<String>,
+        #[arg(long = "depends-on")]
+        depends_on: Vec<String>,
+        #[arg(long = "frontier", default_value = "")]
+        frontier_id: String,
+        #[arg(long)]
+        confidence: Option<f32>,
+        #[arg(long = "triggers")]
+        triggers: Vec<String>,
+        #[arg(long, default_value = "")]
+        owner: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revise a ClaimNode status/evidence/rebuttals/constraints in .baton/graph.json
+    Revise {
+        id: String,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        statement: Option<String>,
+        #[arg(long = "add-evidence")]
+        add_evidence: Vec<String>,
+        #[arg(long = "add-rebuttal")]
+        add_rebuttals: Vec<String>,
+        #[arg(long = "add-assumption")]
+        add_assumptions: Vec<String>,
+        #[arg(long)]
+        constraint: Option<String>,
+        #[arg(long)]
+        confidence: Option<f32>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect .baton/graph.json investigation graph (optionally running transitive drift check)
+    Graph {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        check_drift: bool,
+        #[arg(long, default_value_t = 450)]
+        max_tokens: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export verified facts and falsified paths from .baton/graph.json for recall promotion
+    Promote {
+        #[arg(long)]
+        store: Option<String>,
+        #[arg(long, default_value = "")]
+        scope: String,
+        #[arg(long, default_value = "verified,falsified")]
+        only: String,
         #[arg(long)]
         json: bool,
     },
@@ -294,7 +379,7 @@ enum FrontierCmd {
     },
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.trim().chars().take(max_chars).collect()
 }
 
@@ -392,7 +477,7 @@ pub fn load_state(base: &Path) -> BatonState {
     load_state_strict(base).unwrap_or_default()
 }
 
-fn fnv1a64_file(path: &Path) -> Option<String> {
+pub(crate) fn fnv1a64_file(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in &bytes {
@@ -436,7 +521,7 @@ pub fn extract_ref_path(reference: &str) -> Option<&str> {
     }
 }
 
-fn resolve_ref_path(cwd: &Path, path_str: &str) -> PathBuf {
+pub(crate) fn resolve_ref_path(cwd: &Path, path_str: &str) -> PathBuf {
     let p = Path::new(path_str);
     if p.is_absolute() {
         p.to_path_buf()
@@ -824,7 +909,11 @@ pub fn run_cli(args: &[String]) -> i32 {
             println!("[baton] checkpoint saved (~{tok} tokens)");
             0
         }
-        SubCmd::Resume { json } => {
+        SubCmd::Resume {
+            with_graph,
+            max_tokens,
+            json,
+        } => {
             let mut state = match load_state_strict(&base) {
                 Ok(s) => s,
                 Err(e) => {
@@ -835,6 +924,26 @@ pub fn run_cli(args: &[String]) -> i32 {
             let live_ws = probe_workspace(&cwd);
             let drift = verify_state_drift(&state, &cwd, &live_ws);
             state.workspace = live_ws;
+
+            let load_graph = with_graph || graph::graph_exists(&base);
+            let (graph_opt, graph_drift_opt) = if load_graph {
+                match graph::load_graph_strict(&base) {
+                    Ok(mut g) => {
+                        let gdr = graph::verify_graph_drift(&mut g, &cwd);
+                        if gdr.changed {
+                            let _ = graph::save_graph(&base, &mut g);
+                        }
+                        (Some(g), Some(gdr))
+                    }
+                    Err(e) => {
+                        frontier::emit_err(json, &format!("[baton] {e}"));
+                        return 1;
+                    }
+                }
+            } else {
+                (None, None)
+            };
+
             if json {
                 let mut val = serde_json::to_value(&state)
                     .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
@@ -842,16 +951,129 @@ pub fn run_cli(args: &[String]) -> i32 {
                     if let Ok(dv) = serde_json::to_value(&drift) {
                         obj.insert("drift".to_string(), dv);
                     }
+                    if let Some(ref g) = graph_opt {
+                        if let Ok(gv) = serde_json::to_value(g) {
+                            obj.insert("graph".to_string(), gv);
+                        }
+                    }
+                    if let Some(ref gdr) = graph_drift_opt {
+                        if let Ok(gdv) = serde_json::to_value(gdr) {
+                            obj.insert("graph_drift".to_string(), gdv);
+                        }
+                    }
                 }
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else if graph_opt.is_some() {
+                print!(
+                    "{}",
+                    graph::render_handoff_with_graph(
+                        &state,
+                        graph_opt.as_ref(),
+                        Some(&drift),
+                        graph_drift_opt.as_ref(),
+                        max_tokens,
+                    )
                 );
             } else {
                 print!("{}", render_markdown_with_drift(&state, Some(&drift)));
             }
             0
         }
+        SubCmd::Observe {
+            summary,
+            kind,
+            reference,
+            exit_code,
+            owner,
+            json,
+        } => graph::run_observe(
+            &base, &cwd, &summary, &kind, &reference, exit_code, &owner, json,
+        ),
+        SubCmd::Hypothesis {
+            statement,
+            evidence,
+            assumptions,
+            depends_on,
+            frontier_id,
+            confidence,
+            triggers,
+            owner,
+            force,
+            json,
+        } => graph::run_hypothesis(
+            &base,
+            &cwd,
+            &statement,
+            evidence,
+            assumptions,
+            depends_on,
+            &frontier_id,
+            confidence,
+            triggers,
+            &owner,
+            force,
+            json,
+        ),
+        SubCmd::Revise {
+            id,
+            status,
+            statement,
+            add_evidence,
+            add_rebuttals,
+            add_assumptions,
+            constraint,
+            confidence,
+            reason,
+            json,
+        } => {
+            let parsed_status = match status {
+                Some(ref s) if !s.trim().is_empty() => match graph::ClaimStatus::parse(s) {
+                    Ok(st) => Some(st),
+                    Err(e) => {
+                        frontier::emit_err(json, &format!("[baton revise] {e}"));
+                        return 2;
+                    }
+                },
+                _ => None,
+            };
+            graph::run_revise(
+                &base,
+                &id,
+                graph::ReviseOpts {
+                    status: parsed_status,
+                    statement,
+                    add_evidence,
+                    add_rebuttals,
+                    add_assumptions,
+                    constraint,
+                    confidence,
+                    reason,
+                },
+                json,
+            )
+        }
+        SubCmd::Graph {
+            status,
+            check_drift,
+            max_tokens,
+            json,
+        } => graph::run_graph_view(
+            &base,
+            &cwd,
+            status.as_deref(),
+            check_drift,
+            max_tokens,
+            json,
+        ),
+        SubCmd::Promote {
+            store: _,
+            scope,
+            only,
+            json,
+        } => graph::run_promote_export(&base, &only, &scope, json),
         SubCmd::Claim {
             resource,
             owner,

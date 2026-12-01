@@ -366,9 +366,26 @@ export interface ApProfileOverrides {
 	maskHighWaterTokens?: number;
 	dsmlRecovery?: boolean;
 	yieldCompact?: boolean;
+	autoRecallOnError?: boolean;
+	autoRecallOnRead?: boolean;
+	autoRecallMaxChars?: number;
+	autoBatonTurn0Seed?: boolean;
 }
 
-const MODEL_PROFILE_KNOBS: Readonly<Record<string, Omit<ApProfileOverrides, "modelProfile" | "yieldCompact">>> = {
+const MODEL_PROFILE_KNOBS: Readonly<
+	Record<
+		string,
+		Omit<
+			ApProfileOverrides,
+			| "modelProfile"
+			| "yieldCompact"
+			| "autoRecallOnError"
+			| "autoRecallOnRead"
+			| "autoRecallMaxChars"
+			| "autoBatonTurn0Seed"
+		>
+	>
+> = {
 	balanced: { sieveHardChars: 20000, kvSafeSleepSec: 60, maskHighWaterTokens: 180000, dsmlRecovery: false },
 	deepseek: { sieveHardChars: 12000, kvSafeSleepSec: 45, maskHighWaterTokens: 210000, dsmlRecovery: true },
 	fast: { sieveHardChars: 12000, kvSafeSleepSec: 45, maskHighWaterTokens: 140000, dsmlRecovery: false },
@@ -378,7 +395,7 @@ const MODEL_PROFILE_KNOBS: Readonly<Record<string, Omit<ApProfileOverrides, "mod
 
 /**
  * Load optional Layer 3 declarative profile overrides (`~/.ap/profile.json`) once on startup.
- * Returns `undefined` when missing and no explicit override (`model_profile` != auto or `yield_compact`) is set.
+ * Returns `undefined` when missing and no explicit override (`model_profile` != auto, `yield_compact`, or IOSM memory knobs) is set.
  */
 export function loadApProfile(profilePath?: string): ApProfileOverrides | undefined {
 	try {
@@ -388,20 +405,51 @@ export function loadApProfile(profilePath?: string): ApProfileOverrides | undefi
 			model_profile?: unknown;
 			yield_compact?: unknown;
 			yieldCompact?: unknown;
+			auto_recall_on_error?: unknown;
+			autoRecallOnError?: unknown;
+			auto_recall_on_read?: unknown;
+			autoRecallOnRead?: unknown;
+			auto_recall_max_chars?: unknown;
+			autoRecallMaxChars?: unknown;
+			auto_baton_turn0_seed?: unknown;
+			autoBatonTurn0Seed?: unknown;
 		};
+		const pickBool = (a: unknown, b: unknown): boolean | undefined =>
+			typeof a === "boolean" ? a : typeof b === "boolean" ? b : undefined;
 		const mp = typeof parsed?.model_profile === "string" ? parsed.model_profile.trim().toLowerCase() : "";
-		const yieldCompact =
-			typeof parsed?.yield_compact === "boolean"
-				? parsed.yield_compact
-				: typeof parsed?.yieldCompact === "boolean"
-					? parsed.yieldCompact
+		const yieldCompact = pickBool(parsed?.yield_compact, parsed?.yieldCompact);
+		const autoRecallOnError = pickBool(parsed?.auto_recall_on_error, parsed?.autoRecallOnError);
+		const autoRecallOnRead = pickBool(parsed?.auto_recall_on_read, parsed?.autoRecallOnRead);
+		const autoBatonTurn0Seed = pickBool(parsed?.auto_baton_turn0_seed, parsed?.autoBatonTurn0Seed);
+		const rawMaxChars =
+			typeof parsed?.auto_recall_max_chars === "number"
+				? parsed.auto_recall_max_chars
+				: typeof parsed?.autoRecallMaxChars === "number"
+					? parsed.autoRecallMaxChars
 					: undefined;
+		const autoRecallMaxChars =
+			rawMaxChars !== undefined && Number.isFinite(rawMaxChars) && rawMaxChars >= 120
+				? Math.min(2000, Math.floor(rawMaxChars))
+				: undefined;
 		const knobs = mp && mp !== "auto" ? MODEL_PROFILE_KNOBS[mp] : undefined;
-		if (!knobs && yieldCompact === undefined) return undefined;
+		if (
+			!knobs &&
+			yieldCompact === undefined &&
+			autoRecallOnError === undefined &&
+			autoRecallOnRead === undefined &&
+			autoRecallMaxChars === undefined &&
+			autoBatonTurn0Seed === undefined
+		) {
+			return undefined;
+		}
 		return {
 			modelProfile: knobs ? mp : (mp || "auto"),
 			...(knobs ?? {}),
 			...(yieldCompact !== undefined ? { yieldCompact } : {}),
+			...(autoRecallOnError !== undefined ? { autoRecallOnError } : {}),
+			...(autoRecallOnRead !== undefined ? { autoRecallOnRead } : {}),
+			...(autoRecallMaxChars !== undefined ? { autoRecallMaxChars } : {}),
+			...(autoBatonTurn0Seed !== undefined ? { autoBatonTurn0Seed } : {}),
 		};
 	} catch {
 		return undefined;
@@ -3769,7 +3817,83 @@ export function stripNullOptionalArgs(input: unknown): boolean {
 }
 
 /**
- * Track consecutive read-only single bash probes and nudge toward batched `codemode` (`Promise.allSettled`).
+ * Extract an archive handle ID from an `ap sieve` digest (`ap sieve peek <id>`, `# SIEVE <id>`, or `sieve:<id>`).
+ */
+export function extractSieveArchiveId(text: string): string | undefined {
+	if (!text) return undefined;
+	const m = text.match(/(?:ap sieve peek\s+|sieve:|# SIEVE\s+|\[sieve[^\]]*\bid=)([a-z0-9_-]{6,32})\b/i);
+	return m?.[1];
+}
+
+/**
+ * Extract a compact (<=140 char) error query from a failing shell/edit command and its output for `ap recall match`.
+ */
+export function extractCompactErrorSignature(cmd: string, text: string): string {
+	const cmdHead = (cmd || "").replace(/\s+/g, " ").trim().slice(0, 48);
+	const lines = (text || "")
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter((l) => l.length > 0 && !l.startsWith("[ap "));
+	const errLine =
+		lines.find((l) =>
+			/\b(?:error|exception|failed|panic|errno|enoent|eacces|traceback|assertion|cannot find|not found)\b/i.test(l),
+		) ??
+		lines[0] ??
+		"";
+	const cleanErr = errLine.replace(/\s+/g, " ").slice(0, 96);
+	const combined = [cmdHead, cleanErr].filter(Boolean).join(" ").trim();
+	return combined.slice(0, 140);
+}
+
+/**
+ * Format deduplicated `[ap recall-guard]` lines from `ap recall match --json` output.
+ */
+export function formatRecallGuardBlock(
+	matchesJson: string,
+	seenIds: Set<string>,
+	latestSieveId?: string,
+): { text: string; addedIds: string[] } {
+	if (!matchesJson?.trim()) return { text: "", addedIds: [] };
+	let rows: Array<{ id?: unknown; kind?: unknown; rule?: unknown; derived_constraint?: unknown }> = [];
+	try {
+		const parsed = JSON.parse(matchesJson) as unknown;
+		if (Array.isArray(parsed)) {
+			rows = parsed;
+		} else if (
+			parsed &&
+			typeof parsed === "object" &&
+			Array.isArray((parsed as { matches?: unknown }).matches)
+		) {
+			rows = (parsed as { matches: typeof rows }).matches;
+		}
+	} catch {
+		return { text: "", addedIds: [] };
+	}
+	const lines: string[] = [];
+	const addedIds: string[] = [];
+	for (const row of rows) {
+		const id = typeof row?.id === "string" ? row.id.trim() : "";
+		const rule = typeof row?.rule === "string" ? row.rule.replace(/\s+/g, " ").trim() : "";
+		if (!id || !rule || seenIds.has(id)) continue;
+		seenIds.add(id);
+		addedIds.push(id);
+		const kind = typeof row?.kind === "string" && row.kind.trim() ? row.kind.trim() : "negative";
+		const dc =
+			typeof row?.derived_constraint === "string" && row.derived_constraint.trim()
+				? ` | constraint: ${row.derived_constraint.replace(/\s+/g, " ").trim().slice(0, 120)}`
+				: "";
+		lines.push(`- [${kind} #${id}] ${rule.slice(0, 180)}${dc}`);
+	}
+	if (lines.length === 0) return { text: "", addedIds: [] };
+	const sieveTag = latestSieveId ? ` (evidence: sieve:${latestSieveId})` : "";
+	return {
+		text: `[ap recall-guard] Known workspace pitfall(s)${sieveTag}:\n${lines.join("\n")}`,
+		addedIds,
+	};
+}
+
+/**
+ * Track consecutive read-only single shell probes (bash/powershell/ap read-only) and nudge toward batched `codemode` (`Promise.allSettled`).
  */
 export function trackReadOnlyBashStreak(
 	currentStreak: number,
@@ -3779,10 +3903,12 @@ export function trackReadOnlyBashStreak(
 	if (!cmd || isDestructive) return { nextStreak: 0, shouldTip: false };
 	const clean = cmd.replace(LEADING_SHELL_PREFIX_RE, "").trim();
 	const isReadOnlyProbe =
-		/^(?:ls|dir|cat|head|tail|grep|egrep|fgrep|rg|find|sed|awk|wc|stat|file|strings|python3?|node)\b/i.test(clean);
+		/^(?:ls|dir|cat|head|tail|grep|egrep|fgrep|rg|find|sed|awk|wc|stat|file|strings|python3?|node|Get-Content|Get-ChildItem|Select-String|gc|gci|sls|ap(?:\.exe)?\s+(?:read|search|ls|map|orient))\b/i.test(
+			clean,
+		);
 	if (!isReadOnlyProbe) return { nextStreak: 0, shouldTip: false };
 	const nextStreak = currentStreak + 1;
-	if (nextStreak >= 4 && nextStreak % 4 === 0) {
+	if (nextStreak >= 3 && nextStreak % 3 === 0) {
 		return { nextStreak, shouldTip: true };
 	}
 	return { nextStreak, shouldTip: false };
@@ -6759,6 +6885,9 @@ export default function (pi: ExtensionAPI) {
 	const builtInCodeEditsThisRun = new Set<string>();
 	const largeOverwriteCallIds = new Set<string>();
 	const clampedReadCallIds = new Map<string, { requestedOffset: number; clampedOffset: number; totalLines: number }>();
+	const injectedRecallIds = new Set<string>();
+	const pendingRecallFeedback: Array<{ id: string; turn: number }> = [];
+	const recentSieveHandles: Array<{ sieveId: string; toolName: string; isError: boolean; turn: number }> = [];
 	let settleGateFiredThisRun = false;
 	let stagnantHeavyTurns = 0;
 	let consecutiveLightTurns = 0;
@@ -6791,9 +6920,45 @@ export default function (pi: ExtensionAPI) {
 	let totalToolTurns = 0;
 	let serialSingleTotalTurns = 0;
 
+	const recordSieveHandle = (blocks: Array<Record<string, unknown>>, toolName: string, isError: boolean) => {
+		for (const blk of blocks) {
+			if (blk?.type === "text" && typeof blk.text === "string") {
+				const sieveId = extractSieveArchiveId(blk.text);
+				if (sieveId) {
+					recentSieveHandles.push({ sieveId, toolName, isError, turn: sessionTurnCount });
+					if (recentSieveHandles.length > 8) {
+						recentSieveHandles.shift();
+					}
+					break;
+				}
+			}
+		}
+	};
+
+	const latestSieveRef = (): string | undefined => {
+		const last = recentSieveHandles[recentSieveHandles.length - 1];
+		if (!last || sessionTurnCount - last.turn > 4) return undefined;
+		return last.sieveId;
+	};
+
+	const buildInvestigationPivotHint = (cwd: string | undefined): string => {
+		if (!cwd || !existsSync(join(cwd, ".baton", "graph.json"))) return "";
+		const gr = spawnSync(AP_BIN, ["baton", "graph", "--status", "open,testing", "--max-tokens", "160"], {
+			cwd,
+			encoding: "utf8",
+			timeout: 250,
+			windowsHide: true,
+		});
+		if (gr.status !== 0 || !gr.stdout?.trim()) return "";
+		const sieveId = latestSieveRef();
+		const sieveNote = sieveId ? ` Latest archive: sieve:${sieveId}.` : "";
+		return `\n[ap investigation-pivot]${sieveNote} Falsify stalled hypotheses via \`ap baton revise <id> --status falsified --constraint "<constraint>"\`:\n${gr.stdout.trim().slice(0, 640)}`;
+	};
+
 	const resetRunState = () => {
 		editedFilesThisRun.clear();
 		builtInCodeEditsThisRun.clear();
+		pendingRecallFeedback.length = 0;
 		settleGateFiredThisRun = false;
 	};
 
@@ -6803,6 +6968,8 @@ export default function (pi: ExtensionAPI) {
 		outlinedPaths.clear();
 		largeOverwriteCallIds.clear();
 		clampedReadCallIds.clear();
+		injectedRecallIds.clear();
+		recentSieveHandles.length = 0;
 		resetRunState();
 		stagnantHeavyTurns = 0;
 		consecutiveLightTurns = 0;
@@ -6955,7 +7122,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", (event, ctx) => {
 		const m = ctx?.model;
 		const isDs = isDeepSeekModel(m);
-		if (isDs && Array.isArray(event?.systemPromptOptions?.promptGuidelines)) {
+		const guidelines = event?.systemPromptOptions?.promptGuidelines;
+		if (Array.isArray(guidelines)) {
 			const branch = ctx?.sessionManager?.getBranch?.() ?? [];
 			const hasPriorAssistant =
 				Array.isArray(branch) &&
@@ -6963,15 +7131,39 @@ export default function (pi: ExtensionAPI) {
 					(e: { type?: string; message?: { role?: string } }) =>
 						e?.type === "message" && e.message?.role === "assistant",
 				);
-			const compatMid =
-				(m as { compat?: { supportsMidConvoSystemMessages?: boolean } })?.compat
-					?.supportsMidConvoSystemMessages === true;
-			const alreadyHasApRule = event.systemPromptOptions.promptGuidelines.some(
-				(g: string) => typeof g === "string" && g.includes("In codemode (QuickJS sandbox"),
-			);
-			// Inject on Turn 0 directly into messages[0]; on resumed sessions never emit redundant `rules` diffs!
-			if (!hasPriorAssistant || (compatMid && !alreadyHasApRule)) {
-				injectDeepSeekGuidelines(event.systemPromptOptions.promptGuidelines);
+			if (isDs) {
+				const compatMid =
+					(m as { compat?: { supportsMidConvoSystemMessages?: boolean } })?.compat
+						?.supportsMidConvoSystemMessages === true;
+				const alreadyHasApRule = guidelines.some(
+					(g: string) => typeof g === "string" && g.includes("In codemode (QuickJS sandbox"),
+				);
+				// Inject on Turn 0 directly into messages[0]; on resumed sessions never emit redundant `rules` diffs!
+				if (!hasPriorAssistant || (compatMid && !alreadyHasApRule)) {
+					injectDeepSeekGuidelines(guidelines);
+				}
+			}
+			// Turn-0 ONLY cache-neutral `.baton` seed (never mutates messages[0] mid-session)
+			if (
+				!hasPriorAssistant &&
+				apProfileOverrides?.autoBatonTurn0Seed !== false &&
+				ctx?.cwd &&
+				(existsSync(join(ctx.cwd, ".baton", "graph.json")) || existsSync(join(ctx.cwd, ".baton", "state.json")))
+			) {
+				const alreadyHasSeed = guidelines.some(
+					(g: string) => typeof g === "string" && g.includes("[ap baton-seed]"),
+				);
+				if (!alreadyHasSeed) {
+					const seed = spawnSync(AP_BIN, ["baton", "resume", "--with-graph", "--max-tokens", "350"], {
+						cwd: ctx.cwd,
+						encoding: "utf8",
+						timeout: 1000,
+						windowsHide: true,
+					});
+					if (seed.status === 0 && seed.stdout?.trim()) {
+						guidelines.push(`[ap baton-seed]\n${seed.stdout.trim().slice(0, 1400)}`);
+					}
+				}
 			}
 		}
 		return undefined;
@@ -7038,14 +7230,26 @@ export default function (pi: ExtensionAPI) {
 				timeout: 2500,
 				windowsHide: true,
 			});
-			const bt = spawnSync(AP_BIN, ["baton", "resume"], {
+			const hasGraph = existsSync(join(ctx.cwd, ".baton", "graph.json"));
+			if (hasGraph) {
+				spawnSync(AP_BIN, ["baton", "graph", "--check-drift", "--json"], {
+					cwd: ctx.cwd,
+					encoding: "utf8",
+					timeout: 1500,
+					windowsHide: true,
+				});
+			}
+			const resumeArgs = hasGraph
+				? ["baton", "resume", "--with-graph", "--max-tokens", "450"]
+				: ["baton", "resume"];
+			const bt = spawnSync(AP_BIN, resumeArgs, {
 				cwd: ctx.cwd,
 				encoding: "utf8",
 				timeout: 2000,
 				windowsHide: true,
 			});
 			if (bt.status === 0 && bt.stdout?.trim()) {
-				batonBrief = `\n\n## Baton Task State\n${bt.stdout.trim().slice(0, 1500)}`;
+				batonBrief = `\n\n## Baton Task State\n${bt.stdout.trim().slice(0, 1800)}`;
 			}
 			if (existsSync(join(ctx.cwd, ".baton", "frontier.json"))) {
 				const fr = spawnSync(AP_BIN, ["baton", "frontier", "status", "-k", "4"], {
@@ -7130,6 +7334,11 @@ export default function (pi: ExtensionAPI) {
 				event.signal,
 			);
 			if (!summary || summary.length < 40) return undefined;
+			const untrustedPrefix =
+				"> [working_handoff_untrusted] Navigation summary only — verify claims against code and .baton/graph.json.";
+			if (!summary.startsWith("> [working_handoff_untrusted]")) {
+				summary = `${untrustedPrefix}\n\n${summary}`;
+			}
 			if (readFiles.length > 0) {
 				summary += `\n\n<read-files>\n${readFiles.join("\n")}\n</read-files>`;
 			}
@@ -7161,7 +7370,7 @@ export default function (pi: ExtensionAPI) {
 	): Promise<string | undefined> {
 		const compCtx = {
 			systemPrompt:
-				"You are a context compaction summarizer for a coding agent. Output ONLY a crisp, structured handoff summary with these exact headings: ## Goal & Constraints, ## Verified Facts & Progress, ## Falsified Dead-Ends (DO NOT RETRY), ## Key Decisions & File Map, ## Next Immediate Action. Preserve exact file paths, symbol names, build/test commands, and error signatures. Do NOT continue the conversation.",
+				"You are a context compaction summarizer for a coding agent. Output ONLY a crisp, structured handoff summary with these exact headings: ## Goal & Acceptance, ## Verified Observations (with refs), ## Active Hypotheses & Assumptions, ## Falsified Paths & Derived Constraints (DO NOT RETRY), ## Next Immediate Action. When an earlier summary is present, preserve all prior Verified Observations and Falsified Paths unless explicitly superseded by new evidence. Preserve exact file paths, symbol names, build/test commands, sieve:<id> handles, and error signatures. Do NOT continue the conversation.",
 			messages: [
 				{
 					role: "user" as const,
@@ -7899,6 +8108,24 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 
+		// 0b. Closed-loop recall utility feedback: if injected pitfall rules helped the run settle cleanly, mark helpful (cap 3)
+		if (
+			pendingRecallFeedback.length > 0 &&
+			ctx?.cwd &&
+			existsSync(join(ctx.cwd, ".recall", "vault.db"))
+		) {
+			const uniqueIds = [...new Set(pendingRecallFeedback.map((item) => item.id))].slice(0, 3);
+			pendingRecallFeedback.length = 0;
+			for (const ruleId of uniqueIds) {
+				spawnSync(AP_BIN, ["recall", "feedback", ruleId, "--outcome", "helpful"], {
+					cwd: ctx.cwd,
+					encoding: "utf8",
+					timeout: 150,
+					windowsHide: true,
+				});
+			}
+		}
+
 		if (editedFilesThisRun.size === 0) {
 			return undefined;
 		}
@@ -8180,6 +8407,7 @@ export default function (pi: ExtensionAPI) {
 				);
 				if (sieved) {
 					workingContent = sieved;
+					recordSieveHandle(workingContent, event.toolName, Boolean(event.isError));
 					sievedCount += 1;
 					mutated = true;
 				}
@@ -8479,6 +8707,7 @@ export default function (pi: ExtensionAPI) {
 				);
 				if (sievedShell) {
 					workingContent = sievedShell;
+					recordSieveHandle(workingContent, event.toolName, Boolean(event.isError));
 					outText = workingContent[lastTextIdx].text as string;
 					fullText = extractAllToolResultText(workingContent);
 					sievedCount += 1;
@@ -8486,11 +8715,11 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 
-			if (event.toolName === "bash") {
+			if (event.toolName === "bash" || event.toolName === "powershell") {
 				const st = trackReadOnlyBashStreak(readOnlyBashStreak, cmd, DESTRUCTIVE_OR_WRITE.test(cmd));
 				readOnlyBashStreak = st.nextStreak;
 				if (st.shouldTip && (pi.getActiveTools?.() ?? []).includes("codemode")) {
-					outText += `\n[ap batch-tip] ${readOnlyBashStreak} consecutive single bash probes; batch the next 3-5 checks in ONE codemode Promise.allSettled([tools.mcp__agent_primitives__ap_search(...), tools.read(...)]) script.`;
+					outText += `\n[ap batch-tip] ${readOnlyBashStreak} consecutive single ${event.toolName} read/search probes; batch the next 3-5 checks in ONE codemode Promise.allSettled([tools.mcp__agent_primitives__ap_search(...), tools.read(...)]) script.`;
 					mutated = true;
 				}
 			}
@@ -8501,6 +8730,50 @@ export default function (pi: ExtensionAPI) {
 				if (failTip) {
 					outText += `\n${failTip}`;
 					mutated = true;
+				}
+				if (
+					apProfileOverrides?.autoRecallOnError !== false &&
+					ctx?.cwd &&
+					existsSync(join(ctx.cwd, ".recall", "vault.db"))
+				) {
+					const errSig = extractCompactErrorSignature(cmd, fullText);
+					if (errSig.length >= 6) {
+						const maxChars = String(apProfileOverrides?.autoRecallMaxChars ?? 420);
+						const recallArgs = [
+							"recall",
+							"match",
+							"--query",
+							errSig,
+							"--kind",
+							"negative,deadend,gotcha",
+							"--top",
+							"2",
+							"--max-chars",
+							maxChars,
+							"--json",
+						];
+						if (editedFilesThisRun.size > 0) {
+							recallArgs.push("--files", [...editedFilesThisRun].slice(-3).join(","));
+						}
+						const rr = spawnSync(AP_BIN, recallArgs, {
+							cwd: ctx.cwd,
+							encoding: "utf8",
+							timeout: 200,
+							windowsHide: true,
+						});
+						if (rr.status === 0 && rr.stdout?.trim()) {
+							const guard = formatRecallGuardBlock(rr.stdout, injectedRecallIds, latestSieveRef());
+							if (guard.text) {
+								outText += `\n${guard.text}`;
+								for (const id of guard.addedIds) {
+									pendingRecallFeedback.push({ id, turn: sessionTurnCount });
+								}
+								guardsTriggered += 1;
+								textMutated = true;
+								mutated = true;
+							}
+						}
+					}
 				}
 			}
 
@@ -8521,7 +8794,8 @@ export default function (pi: ExtensionAPI) {
 							: loopHit.isError
 								? `\n[ap loop-breaker] Repeated failing shell command (${loopHit.count}/${LOOP_WINDOW} calls) without intervening edits. Pause, inspect root cause, edit code or switch strategy instead of retrying identically.`
 								: `\n[ap loop-breaker] Identical shell command repeated (${loopHit.count}/${LOOP_WINDOW} calls) without edits. Avoid redundant polling; summarize findings or pivot to the next concrete action.`;
-					outText = `${outText}${hint}`;
+					const pivotHint = buildInvestigationPivotHint(ctx?.cwd);
+					outText = `${outText}${hint}${pivotHint}`;
 					guardsTriggered += 1;
 					mutated = true;
 					const evBus = (pi as { events?: { emit?: (ch: string, d: unknown) => void } }).events;
@@ -8540,7 +8814,8 @@ export default function (pi: ExtensionAPI) {
 
 		// D. DeepSeek overthinking stagnation nudge (emitted once after 3 consecutive >12k-char thinking turns without edits)
 		if (pendingThinkingNudge) {
-			outText += `\n[ap thinking-guard] 3 consecutive heavy-thinking turns without code changes. Commit to one concrete edit, focused test, or ap_locate/ap_changes call now.`;
+			const pivotHint = buildInvestigationPivotHint(ctx?.cwd);
+			outText += `\n[ap thinking-guard] 3 consecutive heavy-thinking turns without code changes. Commit to one concrete edit, focused test, or ap_locate/ap_changes call now.${pivotHint}`;
 			pendingThinkingNudge = false;
 			stagnantHeavyTurns = 0;
 			guardsTriggered += 1;

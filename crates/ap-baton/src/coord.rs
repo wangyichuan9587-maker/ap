@@ -276,7 +276,7 @@ fn is_cjk(c: char) -> bool {
 }
 
 /// Tokenize mixed English camelCase/snake_case identifiers + CJK bigrams for high-recall semantic dedup.
-fn tokenize_hybrid(text: &str) -> Vec<String> {
+pub(crate) fn tokenize_hybrid(text: &str) -> Vec<String> {
     let mut toks = Vec::new();
     let mut ascii_buf = String::new();
     let mut cjk_run: Vec<char> = Vec::new();

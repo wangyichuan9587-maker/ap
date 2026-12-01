@@ -49,6 +49,39 @@ pub struct RuleMatch {
     pub stale: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stale_reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence_ref: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assumptions: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub derived_constraint: String,
+    #[serde(default)]
+    pub outcome_pos: i64,
+    #[serde(default)]
+    pub outcome_neg: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackReport {
+    pub ok: bool,
+    pub id: String,
+    pub outcome: String,
+    pub outcome_pos: i64,
+    pub outcome_neg: i64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncBatonReport {
+    pub ok: bool,
+    pub store: String,
+    pub baton_dir: String,
+    pub imported: usize,
+    pub verified_count: usize,
+    pub falsified_count: usize,
+    pub elapsed_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +162,15 @@ enum SubCmd {
         /// Optional heading/section label
         #[arg(long, default_value = "")]
         section: String,
+        /// Optional evidence reference (e.g. file:line or sieve:<id>)
+        #[arg(long = "evidence", default_value = "")]
+        evidence_ref: String,
+        /// Optional derived constraint text
+        #[arg(long = "constraint", default_value = "")]
+        derived_constraint: String,
+        /// Optional explicit assumptions
+        #[arg(long = "assumptions", default_value = "")]
+        assumptions: String,
     },
     /// Retrieve top-K matching rules in <1ms
     Match {
@@ -147,6 +189,36 @@ enum SubCmd {
         /// Optional total character budget across emitted rules (0 = unlimited)
         #[arg(long, default_value_t = 0)]
         max_chars: usize,
+        /// Optional token budget across emitted rules (converted to max_chars when max_chars == 0)
+        #[arg(long, default_value_t = 0)]
+        budget_tokens: usize,
+        /// Reserved slot count for negative/deadend constraints (default: 1 when top >= 2 and --kind unset)
+        #[arg(long)]
+        reserve_negative: Option<usize>,
+        /// Comma-separated rule statuses to exclude (default: 'obsolete')
+        #[arg(long, default_value = "obsolete")]
+        exclude_status: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record empirical outcome feedback (helpful|unhelpful|obsolete) on a recalled rule ID
+    Feedback {
+        id: String,
+        #[arg(long)]
+        outcome: String,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import verified facts and falsified dead-ends from .baton/graph.json into the recall vault
+    SyncBaton {
+        #[arg(long = "baton-dir")]
+        baton_dir: Option<PathBuf>,
+        #[arg(long, default_value = "")]
+        scope: String,
+        #[arg(long, default_value = "verified,falsified")]
+        only: String,
         #[arg(long)]
         json: bool,
     },
@@ -489,6 +561,80 @@ fn read_table_cols(conn: &Connection, table: &str) -> rusqlite::Result<Vec<Strin
     Ok(rows.flatten().collect())
 }
 
+fn extract_path_trigger_prefixes(triggers: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw in triggers.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let tl = raw
+            .to_lowercase()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        if !(tl.contains('/') || tl.contains('*') || tl.contains('?')) {
+            continue;
+        }
+        let has_wc = tl.contains('*') || tl.contains('?');
+        let prefix = if !has_wc {
+            tl.trim_end_matches('/').to_string()
+        } else {
+            let before_wc = tl.split(['*', '?']).next().unwrap_or("");
+            if before_wc.ends_with('/') {
+                before_wc.trim_end_matches('/').to_string()
+            } else if let Some((dir, _)) = before_wc.rsplit_once('/') {
+                dir.trim_end_matches('/').to_string()
+            } else {
+                "*".to_string()
+            }
+        };
+        let eff_prefix = if prefix.is_empty() {
+            "*".to_string()
+        } else {
+            prefix
+        };
+        let pair = (tl, eff_prefix);
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    out
+}
+
+fn file_lookup_prefixes(norm_file_lower: &str) -> Vec<String> {
+    let mut out = vec!["*".to_string()];
+    let clean = norm_file_lower.trim_matches('/');
+    if clean.is_empty() {
+        return out;
+    }
+    let mut cur = String::new();
+    for seg in clean.split('/').filter(|s| !s.is_empty()) {
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(seg);
+        if !out.contains(&cur) {
+            out.push(cur.clone());
+        }
+    }
+    out
+}
+
+fn upsert_rule_path_triggers(
+    conn: &Connection,
+    rule_id: &str,
+    triggers: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM rule_path_triggers WHERE rule_id = ?1",
+        params![rule_id],
+    )?;
+    for (trig_norm, prefix) in extract_path_trigger_prefixes(triggers) {
+        conn.execute(
+            "INSERT INTO rule_path_triggers (rule_id, trigger_norm, prefix) VALUES (?1, ?2, ?3)",
+            params![rule_id, trig_norm, prefix],
+        )?;
+    }
+    Ok(())
+}
+
 fn vault_needs_migration(conn: &Connection) -> rusqlite::Result<bool> {
     let rules_cols: HashSet<String> = read_table_cols(conn, "rules")?.into_iter().collect();
     let required_cols = [
@@ -500,6 +646,12 @@ fn vault_needs_migration(conn: &Connection) -> rusqlite::Result<bool> {
         "weight",
         "section",
         "origin",
+        "evidence_ref",
+        "assumptions",
+        "derived_constraint",
+        "outcome_pos",
+        "outcome_neg",
+        "status",
     ];
     if rules_cols.is_empty() || required_cols.iter().any(|c| !rules_cols.contains(*c)) {
         return Ok(true);
@@ -509,11 +661,16 @@ fn vault_needs_migration(conn: &Connection) -> rusqlite::Result<bool> {
         return Ok(true);
     }
     let sync_cols = read_table_cols(conn, "sync_files")?;
-    Ok(sync_cols.is_empty())
+    if sync_cols.is_empty() {
+        return Ok(true);
+    }
+    let rpt_cols = read_table_cols(conn, "rule_path_triggers")?;
+    Ok(rpt_cols.is_empty())
 }
 
 fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let rpt_existed = !read_table_cols(&tx, "rule_path_triggers")?.is_empty();
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS rules (
             id TEXT PRIMARY KEY,
@@ -530,7 +687,13 @@ fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             scope TEXT NOT NULL DEFAULT '',
             weight REAL NOT NULL DEFAULT 1.0,
             section TEXT NOT NULL DEFAULT '',
-            origin TEXT NOT NULL DEFAULT 'manual'
+            origin TEXT NOT NULL DEFAULT 'manual',
+            evidence_ref TEXT NOT NULL DEFAULT '',
+            assumptions TEXT NOT NULL DEFAULT '',
+            derived_constraint TEXT NOT NULL DEFAULT '',
+            outcome_pos INTEGER NOT NULL DEFAULT 0,
+            outcome_neg INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'active'
         );
         CREATE TABLE IF NOT EXISTS sync_files (
             file_path TEXT PRIMARY KEY,
@@ -540,7 +703,14 @@ fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             scope TEXT NOT NULL DEFAULT '',
             entry_count INTEGER NOT NULL DEFAULT 0,
             synced_at INTEGER NOT NULL DEFAULT 0
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS rule_path_triggers (
+            rule_id TEXT NOT NULL,
+            trigger_norm TEXT NOT NULL,
+            prefix TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rpt_prefix ON rule_path_triggers(prefix);
+        CREATE INDEX IF NOT EXISTS idx_rpt_rule_id ON rule_path_triggers(rule_id);",
     )?;
     let existing_cols: HashSet<String> = read_table_cols(&tx, "rules")?.into_iter().collect();
     let mut added_search_tokens = false;
@@ -577,6 +747,30 @@ fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             "origin",
             "ALTER TABLE rules ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual'",
         ),
+        (
+            "evidence_ref",
+            "ALTER TABLE rules ADD COLUMN evidence_ref TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "assumptions",
+            "ALTER TABLE rules ADD COLUMN assumptions TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "derived_constraint",
+            "ALTER TABLE rules ADD COLUMN derived_constraint TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "outcome_pos",
+            "ALTER TABLE rules ADD COLUMN outcome_pos INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "outcome_neg",
+            "ALTER TABLE rules ADD COLUMN outcome_neg INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "status",
+            "ALTER TABLE rules ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+        ),
     ] {
         if !existing_cols.contains(col) {
             tx.execute(ddl, [])?;
@@ -585,6 +779,10 @@ fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             }
         }
     }
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_rules_status_kind ON rules(status, kind)",
+        [],
+    )?;
 
     let fts_cols = read_table_cols(&tx, "rules_fts")?;
     let need_fts_rebuild = fts_cols.len() != 2 || !fts_cols.iter().any(|c| c == "search_tokens");
@@ -640,6 +838,19 @@ fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
                 "INSERT INTO rules_fts (id, search_tokens) VALUES (?1, ?2)",
                 params![id, toks],
             )?;
+        }
+    }
+
+    // Backfill rule_path_triggers when migrating an existing pre-IOSM vault
+    if !rpt_existed {
+        let all_trigs: Vec<(String, String)> = {
+            let mut st = tx.prepare("SELECT id, triggers FROM rules")?;
+            let rows =
+                st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.flatten().collect()
+        };
+        for (id, trigs) in all_trigs {
+            upsert_rule_path_triggers(&tx, &id, &trigs)?;
         }
     }
     tx.commit()
@@ -763,6 +974,37 @@ pub fn add_rule_full(
     weight: f64,
     section: &str,
 ) -> rusqlite::Result<String> {
+    add_rule_iosm(
+        conn,
+        cwd,
+        triggers,
+        rule,
+        kind,
+        source_file,
+        scope,
+        weight,
+        section,
+        "",
+        "",
+        "",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_rule_iosm(
+    conn: &Connection,
+    cwd: &Path,
+    triggers: &str,
+    rule: &str,
+    kind: &str,
+    source_file: &str,
+    scope: &str,
+    weight: f64,
+    section: &str,
+    evidence_ref: &str,
+    derived_constraint: &str,
+    assumptions: &str,
+) -> rusqlite::Result<String> {
     let norm_rule = rule.split_whitespace().collect::<Vec<_>>().join(" ");
     let norm_trig = triggers
         .split(',')
@@ -773,6 +1015,9 @@ pub fn add_rule_full(
     let norm_src = normalize_source_file(source_file);
     let norm_scope = normalize_scopes(scope);
     let norm_section = section.trim().to_string();
+    let norm_ev = evidence_ref.trim().to_string();
+    let norm_dc = derived_constraint.trim().to_string();
+    let norm_assump = assumptions.trim().to_string();
     let eff_weight = if weight.is_finite() {
         weight.clamp(0.05, 100.0)
     } else {
@@ -796,7 +1041,7 @@ pub fn add_rule_full(
     let rule_id = format!("{:x}", hasher.finalize())[..10].to_string();
     let now = now_epoch();
     let tokens = tokenize_cjk_hybrid(&format!(
-        "{} {norm_section} {norm_rule} {kind} {}",
+        "{} {norm_section} {norm_rule} {norm_dc} {kind} {}",
         norm_trig.replace(',', " "),
         norm_scope.replace(',', " ")
     ));
@@ -819,8 +1064,8 @@ pub fn add_rule_full(
     };
 
     conn.execute(
-        "INSERT INTO rules (id, kind, triggers, rule, search_tokens, hits, created_at, last_hit_at, source_file, source_hash, git_commit, scope, weight, section, origin)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, 'manual')
+        "INSERT INTO rules (id, kind, triggers, rule, search_tokens, hits, created_at, last_hit_at, source_file, source_hash, git_commit, scope, weight, section, origin, evidence_ref, assumptions, derived_constraint, outcome_pos, outcome_neg, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, 'manual', ?13, ?14, ?15, 0, 0, 'active')
          ON CONFLICT(id) DO UPDATE SET
              kind=excluded.kind,
              triggers=excluded.triggers,
@@ -832,6 +1077,10 @@ pub fn add_rule_full(
              scope=excluded.scope,
              weight=excluded.weight,
              section=excluded.section,
+             evidence_ref=CASE WHEN excluded.evidence_ref != '' THEN excluded.evidence_ref ELSE rules.evidence_ref END,
+             assumptions=CASE WHEN excluded.assumptions != '' THEN excluded.assumptions ELSE rules.assumptions END,
+             derived_constraint=CASE WHEN excluded.derived_constraint != '' THEN excluded.derived_constraint ELSE rules.derived_constraint END,
+             status='active',
              origin='manual'",
         params![
             rule_id,
@@ -845,7 +1094,10 @@ pub fn add_rule_full(
             git_commit,
             norm_scope,
             eff_weight,
-            norm_section
+            norm_section,
+            norm_ev,
+            norm_assump,
+            norm_dc
         ],
     )?;
     conn.execute("DELETE FROM rules_fts WHERE id = ?1", params![rule_id])?;
@@ -853,6 +1105,7 @@ pub fn add_rule_full(
         "INSERT INTO rules_fts (id, search_tokens) VALUES (?1, ?2)",
         params![rule_id, tokens],
     )?;
+    upsert_rule_path_triggers(conn, &rule_id, &norm_trig)?;
     conn.execute_batch("COMMIT")?;
     tx_guard.committed = true;
     Ok(rule_id)
@@ -922,6 +1175,12 @@ struct StoredRow {
     created_at: i64,
     source_file: String,
     source_hash: String,
+    evidence_ref: String,
+    assumptions: String,
+    derived_constraint: String,
+    outcome_pos: i64,
+    outcome_neg: i64,
+    status: String,
 }
 
 fn is_negative_kind(kind: &str) -> bool {
@@ -931,6 +1190,14 @@ fn is_negative_kind(kind: &str) -> bool {
         "negative" | "deadend" | "trap" | "anti" | "blocker" | "forbidden"
     ) || k.contains("negative")
         || k.contains("deadend")
+}
+
+fn kind_matches_filter(row_kind: &str, requested: &[String]) -> bool {
+    if requested.is_empty() {
+        return true;
+    }
+    let rk = row_kind.to_ascii_lowercase();
+    requested.iter().any(|k| rk.contains(k.as_str()))
 }
 
 pub fn match_rules(
@@ -975,20 +1242,58 @@ pub fn match_rules_scoped(
     scope_filter: Option<&str>,
     max_chars: usize,
 ) -> rusqlite::Result<(Vec<RuleMatch>, f64)> {
-    let t0 = Instant::now();
-    let mut scores: HashMap<String, f64> = HashMap::new();
-    let mut rows_by_id: HashMap<String, StoredRow> = HashMap::new();
+    match_rules_iosm(
+        conn,
+        cwd,
+        query,
+        files,
+        top_k,
+        kind_filter,
+        scope_filter,
+        max_chars,
+        None,
+        "obsolete",
+    )
+}
 
-    let kind_req = kind_filter
-        .map(str::trim)
+/// Two-phase O(log N + K) candidate retrieval (FTS5 + path-prefix index), Laplace empirical utility ranking,
+/// and guaranteed negative/dead-end slot reservation.
+#[allow(clippy::too_many_arguments)]
+pub fn match_rules_iosm(
+    conn: &Connection,
+    cwd: &Path,
+    query: &str,
+    files: &[String],
+    top_k: usize,
+    kind_filter: Option<&str>,
+    scope_filter: Option<&str>,
+    max_chars: usize,
+    reserve_negative: Option<usize>,
+    exclude_status: &str,
+) -> rusqlite::Result<(Vec<RuleMatch>, f64)> {
+    let t0 = Instant::now();
+    if top_k == 0 {
+        return Ok((Vec::new(), t0.elapsed().as_secs_f64() * 1000.0));
+    }
+
+    let requested_kinds: Vec<String> = kind_filter
+        .unwrap_or("")
+        .split([',', ';'])
+        .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
+        .collect();
     let requested_scopes: Vec<String> = scope_filter
         .unwrap_or("")
         .split([',', ';'])
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    let excluded_statuses: Vec<String> = exclude_status
+        .split([',', ';'])
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     let q_lower = query.to_lowercase();
     let norm_files: Vec<String> = files
         .iter()
@@ -1002,11 +1307,157 @@ pub fn match_rules_scoped(
         .collect();
     let norm_files_lower: Vec<String> = norm_files.iter().map(|f| f.to_lowercase()).collect();
 
+    let mut candidate_ids: Vec<String> = Vec::new();
+    let mut candidate_seen: HashSet<String> = HashSet::new();
+    let mut fts_boosts: HashMap<String, f64> = HashMap::new();
+
+    // Candidate Phase A: SQLite FTS5 streaming cursor joined on `rules` (avoids SELECT * full-table scan)
+    let combined_q = format!("{query} {}", norm_files.join(" "));
+    let mut q_tokens: Vec<String> = Vec::new();
+    for raw_tok in tokenize_cjk_hybrid(&combined_q).split_whitespace() {
+        let cleaned: String = raw_tok
+            .chars()
+            .filter(|&c| c.is_alphanumeric() || c == '_' || is_cjk(c))
+            .collect();
+        let keep = cleaned.chars().count() >= 2
+            || cleaned.chars().any(is_cjk)
+            || (!cleaned.is_empty() && cleaned.chars().all(|c| c.is_ascii_digit()));
+        if keep && !q_tokens.contains(&cleaned) {
+            q_tokens.push(cleaned);
+            if q_tokens.len() >= 24 {
+                break;
+            }
+        }
+    }
+
+    if !q_tokens.is_empty() {
+        let fts_expr = q_tokens
+            .iter()
+            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if let Ok(mut fts_stmt) = conn.prepare(
+            "SELECT f.id, bm25(rules_fts) AS rank, r.kind, r.scope, r.status \
+             FROM rules_fts f JOIN rules r ON r.id = f.id \
+             WHERE rules_fts MATCH ?1 ORDER BY rank",
+        ) {
+            if let Ok(rows) = fts_stmt.query_map(params![fts_expr], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3).unwrap_or_default(),
+                    r.get::<_, String>(4).unwrap_or_else(|_| "active".into()),
+                ))
+            }) {
+                let mut matched_in_scope = 0usize;
+                for (rid, rank, kind, scope, status) in rows.flatten() {
+                    if excluded_statuses
+                        .iter()
+                        .any(|st| st.eq_ignore_ascii_case(&status))
+                    {
+                        continue;
+                    }
+                    if !kind_matches_filter(&kind, &requested_kinds) {
+                        continue;
+                    }
+                    if !scope_matches(&scope, &requested_scopes) {
+                        continue;
+                    }
+                    let boost = (-rank).max(0.5);
+                    *fts_boosts.entry(rid.clone()).or_insert(0.0) += boost;
+                    if candidate_seen.insert(rid.clone()) {
+                        candidate_ids.push(rid);
+                    }
+                    matched_in_scope += 1;
+                    if matched_in_scope >= 160 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Candidate Phase B: Indexed path-prefix lookup via `rule_path_triggers`
+    if !norm_files_lower.is_empty() {
+        let mut prefixes: Vec<String> = Vec::new();
+        for nfl in &norm_files_lower {
+            for pre in file_lookup_prefixes(nfl) {
+                if !prefixes.contains(&pre) {
+                    prefixes.push(pre);
+                }
+            }
+        }
+        if !prefixes.is_empty() {
+            let placeholders = (1..=prefixes.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT DISTINCT rpt.rule_id, r.kind, r.scope, r.status \
+                 FROM rule_path_triggers rpt JOIN rules r ON r.id = rpt.rule_id \
+                 WHERE rpt.prefix IN ({placeholders}) LIMIT 256"
+            );
+            if let Ok(mut st) = conn.prepare(&sql) {
+                let params_refs: Vec<&dyn rusqlite::ToSql> =
+                    prefixes.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+                if let Ok(rows) = st.query_map(params_refs.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2).unwrap_or_default(),
+                        r.get::<_, String>(3).unwrap_or_else(|_| "active".into()),
+                    ))
+                }) {
+                    let mut added = 0usize;
+                    for (rid, kind, scope, status) in rows.flatten() {
+                        if excluded_statuses
+                            .iter()
+                            .any(|st| st.eq_ignore_ascii_case(&status))
+                        {
+                            continue;
+                        }
+                        if !kind_matches_filter(&kind, &requested_kinds) {
+                            continue;
+                        }
+                        if !scope_matches(&scope, &requested_scopes) {
+                            continue;
+                        }
+                        if candidate_seen.insert(rid.clone()) {
+                            candidate_ids.push(rid);
+                            added += 1;
+                            if added >= 128 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if candidate_ids.is_empty() {
+        return Ok((Vec::new(), t0.elapsed().as_secs_f64() * 1000.0));
+    }
+
+    // Hydrate ONLY the <=288 candidate rows (O(K), zero full-table scan)
+    let mut rows_by_id: HashMap<String, StoredRow> = HashMap::with_capacity(candidate_ids.len());
     {
-        let mut stmt = conn.prepare(
-            "SELECT id, kind, triggers, rule, hits, created_at, source_file, source_hash, scope, weight, section FROM rules",
-        )?;
-        let iter = stmt.query_map([], |r| {
+        let placeholders = (1..=candidate_ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, kind, triggers, rule, hits, created_at, source_file, source_hash, \
+             scope, weight, section, evidence_ref, assumptions, derived_constraint, \
+             outcome_pos, outcome_neg, status FROM rules WHERE id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params_refs: Vec<&dyn rusqlite::ToSql> = candidate_ids
+            .iter()
+            .map(|id| id as &dyn rusqlite::ToSql)
+            .collect();
+        let iter = stmt.query_map(params_refs.as_slice(), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 StoredRow {
@@ -1020,99 +1471,54 @@ pub fn match_rules_scoped(
                     scope: r.get(8).unwrap_or_default(),
                     weight: r.get(9).unwrap_or(1.0),
                     section: r.get(10).unwrap_or_default(),
+                    evidence_ref: r.get(11).unwrap_or_default(),
+                    assumptions: r.get(12).unwrap_or_default(),
+                    derived_constraint: r.get(13).unwrap_or_default(),
+                    outcome_pos: r.get(14).unwrap_or(0),
+                    outcome_neg: r.get(15).unwrap_or(0),
+                    status: r.get(16).unwrap_or_else(|_| "active".into()),
                 },
             ))
         })?;
         for item in iter {
             let (rid, row) = item?;
-            if let Some(ref kr) = kind_req {
-                if !row.kind.to_ascii_lowercase().contains(kr.as_str()) {
-                    continue;
-                }
-            }
-            if !scope_matches(&row.scope, &requested_scopes) {
-                continue;
-            }
-            let mut sc = 0.0;
-            for trig in row
-                .triggers
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let tl = trig.to_lowercase().replace('\\', "/");
-                if tl.contains('*') || tl.contains('?') || tl.contains('/') {
-                    let prefix = tl.trim_end_matches(['/', '*']);
-                    for nfl in &norm_files_lower {
-                        if wildcard_match(&tl, nfl)
-                            || (!prefix.is_empty()
-                                && (nfl == prefix || nfl.starts_with(&format!("{prefix}/"))))
-                        {
-                            sc += 8.0;
-                        }
-                    }
-                    if !prefix.is_empty() && contains_token_bounded(&q_lower, prefix, true) {
-                        sc += 4.0;
-                    }
-                } else if contains_token_bounded(&q_lower, &tl, false)
-                    || norm_files_lower
-                        .iter()
-                        .any(|nfl| contains_token_bounded(nfl, &tl, false))
-                {
-                    sc += 5.0;
-                }
-            }
-            if sc > 0.0 {
-                scores.insert(rid.clone(), sc);
-            }
             rows_by_id.insert(rid, row);
         }
     }
 
-    let combined_q = format!("{query} {}", norm_files.join(" "));
-    let mut q_tokens: Vec<String> = Vec::new();
-    for raw_tok in tokenize_cjk_hybrid(&combined_q).split_whitespace() {
-        let cleaned: String = raw_tok
-            .chars()
-            .filter(|&c| c.is_alphanumeric() || c == '_' || is_cjk(c))
-            .collect();
-        if (cleaned.chars().count() >= 2 || cleaned.chars().any(is_cjk))
-            && !q_tokens.contains(&cleaned)
+    let mut scores: HashMap<String, f64> = HashMap::with_capacity(rows_by_id.len());
+    for (rid, row) in &rows_by_id {
+        let mut sc = fts_boosts.get(rid).copied().unwrap_or(0.0);
+        for trig in row
+            .triggers
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            q_tokens.push(cleaned);
-            if q_tokens.len() >= 24 {
-                break;
-            }
-        }
-    }
-
-    if !q_tokens.is_empty() && !rows_by_id.is_empty() {
-        let fts_expr = q_tokens
-            .iter()
-            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        // Stream BM25 hits in rank order and collect up to 64 in-scope/in-kind matches
-        // so scoped queries on large multi-scope vaults are never starved by global LIMIT 64.
-        if let Ok(mut fts_stmt) = conn.prepare(
-            "SELECT f.id, bm25(rules_fts) AS rank FROM rules_fts f WHERE rules_fts MATCH ?1 ORDER BY rank",
-        ) {
-            if let Ok(rows) = fts_stmt.query_map(params![fts_expr], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-            }) {
-                let mut matched_in_scope = 0usize;
-                for pair in rows.flatten() {
-                    if !rows_by_id.contains_key(&pair.0) {
-                        continue;
-                    }
-                    let boost = (-pair.1).max(0.5);
-                    *scores.entry(pair.0).or_insert(0.0) += boost;
-                    matched_in_scope += 1;
-                    if matched_in_scope >= 64 {
-                        break;
+            let tl = trig.to_lowercase().replace('\\', "/");
+            if tl.contains('*') || tl.contains('?') || tl.contains('/') {
+                let prefix = tl.trim_end_matches(['/', '*']);
+                for nfl in &norm_files_lower {
+                    if wildcard_match(&tl, nfl)
+                        || (!prefix.is_empty()
+                            && (nfl == prefix || nfl.starts_with(&format!("{prefix}/"))))
+                    {
+                        sc += 8.0;
                     }
                 }
+                if !prefix.is_empty() && contains_token_bounded(&q_lower, prefix, true) {
+                    sc += 4.0;
+                }
+            } else if contains_token_bounded(&q_lower, &tl, false)
+                || norm_files_lower
+                    .iter()
+                    .any(|nfl| contains_token_bounded(nfl, &tl, false))
+            {
+                sc += 5.0;
             }
+        }
+        if sc > 0.0 {
+            scores.insert(rid.clone(), sc);
         }
     }
 
@@ -1121,11 +1527,22 @@ pub fn match_rules_scoped(
     for (rid, sc) in scores.iter_mut() {
         if *sc > 0.0 {
             if let Some(r) = rows_by_id.get(rid) {
-                // Utility-decay bonus: reinforced hits boost score; unhit old entries gently decay
+                let pos = r.outcome_pos.max(0) as f64;
+                let neg = r.outcome_neg.max(0) as f64;
+                let utility_ratio = (pos + 1.0) / (pos + neg + 2.0);
+                let utility_mult = 0.5 + utility_ratio;
+                let hit_bonus = ((r.hits as f64).min(10.0) * 0.08) * utility_ratio;
                 let age_days = ((now - r.created_at).max(0) as f64) / 86_400.0;
-                *sc += (r.hits as f64).min(10.0) * 0.20 - (age_days * 0.01).min(1.5);
-                if is_negative_kind(&r.kind) {
-                    *sc += 0.25;
+                let age_decay = (age_days * 0.01).min(1.5);
+                let neg_bonus = if is_negative_kind(&r.kind) { 0.25 } else { 0.0 };
+                let eff_w = if r.weight.is_finite() {
+                    r.weight.clamp(0.05, 100.0)
+                } else {
+                    1.0
+                };
+                *sc = ((*sc + hit_bonus + neg_bonus - age_decay).max(0.05)) * utility_mult * eff_w;
+                if r.status.eq_ignore_ascii_case("invalidated") {
+                    *sc *= 0.60;
                 }
                 let (is_stale, reason) = check_provenance(cwd, &r.source_file, &r.source_hash);
                 if is_stale {
@@ -1135,12 +1552,6 @@ pub fn match_rules_scoped(
                         0.65
                     };
                 }
-                let eff_w = if r.weight.is_finite() {
-                    r.weight.clamp(0.05, 100.0)
-                } else {
-                    1.0
-                };
-                *sc = (*sc).max(0.05) * eff_w;
                 provenance_by_id.insert(rid.clone(), (is_stale, reason));
             }
         }
@@ -1148,11 +1559,54 @@ pub fn match_rules_scoped(
 
     let mut ranked: Vec<(String, f64)> = scores.into_iter().filter(|(_, sc)| *sc > 0.0).collect();
     ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    ranked.truncate(top_k);
+
+    // Negative-slot guarantee: default 1 when top_k >= 2 and no explicit --kind filter
+    let eff_reserve = match reserve_negative {
+        Some(n) => n.min(top_k),
+        None => {
+            if top_k >= 2 && requested_kinds.is_empty() {
+                1
+            } else {
+                0
+            }
+        }
+    };
+
+    let mut selected: Vec<(String, f64)> = ranked.iter().take(top_k).cloned().collect();
+    if eff_reserve > 0 && ranked.len() > top_k {
+        let mut neg_in_sel = selected
+            .iter()
+            .filter(|(rid, _)| {
+                rows_by_id
+                    .get(rid)
+                    .is_some_and(|r| is_negative_kind(&r.kind))
+            })
+            .count();
+        if neg_in_sel < eff_reserve {
+            for (rid, sc) in ranked.iter().skip(top_k) {
+                if neg_in_sel >= eff_reserve || *sc < 1.5 {
+                    break;
+                }
+                if rows_by_id
+                    .get(rid)
+                    .is_some_and(|r| is_negative_kind(&r.kind))
+                {
+                    if let Some(pos_idx) = selected.iter().rposition(|(srid, _)| {
+                        rows_by_id
+                            .get(srid)
+                            .is_some_and(|r| !is_negative_kind(&r.kind))
+                    }) {
+                        selected[pos_idx] = (rid.clone(), *sc);
+                        neg_in_sel += 1;
+                    }
+                }
+            }
+        }
+    }
 
     let mut used_chars = 0usize;
     let mut results = Vec::new();
-    for (rid, sc) in ranked {
+    for (rid, sc) in selected {
         if let Some(r) = rows_by_id.get(&rid) {
             let entry_len = r.kind.len() + r.triggers.len() + r.rule.len() + 16;
             if max_chars > 0 && !results.is_empty() && used_chars + entry_len > max_chars {
@@ -1177,12 +1631,307 @@ pub fn match_rules_scoped(
                 source_file: r.source_file.clone(),
                 stale,
                 stale_reason,
+                evidence_ref: r.evidence_ref.clone(),
+                assumptions: r.assumptions.clone(),
+                derived_constraint: r.derived_constraint.clone(),
+                outcome_pos: r.outcome_pos,
+                outcome_neg: r.outcome_neg,
+                status: r.status.clone(),
             });
         }
     }
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok((results, elapsed_ms))
+}
+
+pub fn record_feedback(
+    conn: &Connection,
+    rule_id: &str,
+    outcome: &str,
+    _note: &str,
+) -> Result<FeedbackReport, String> {
+    let norm_outcome = outcome.trim().to_ascii_lowercase();
+    let changed = match norm_outcome.as_str() {
+        "helpful" | "pos" | "positive" => conn
+            .execute(
+                "UPDATE rules SET outcome_pos = outcome_pos + 1, status = 'active' WHERE id = ?1",
+                params![rule_id],
+            )
+            .map_err(|e| e.to_string())?,
+        "unhelpful" | "neg" | "negative" => conn
+            .execute(
+                "UPDATE rules SET outcome_neg = outcome_neg + 1 WHERE id = ?1",
+                params![rule_id],
+            )
+            .map_err(|e| e.to_string())?,
+        "obsolete" | "retire" => conn
+            .execute(
+                "UPDATE rules SET status = 'obsolete' WHERE id = ?1",
+                params![rule_id],
+            )
+            .map_err(|e| e.to_string())?,
+        other => {
+            return Err(format!(
+                "invalid feedback outcome `{other}`; expected helpful|unhelpful|obsolete"
+            ));
+        }
+    };
+    if changed == 0 {
+        return Err(format!("rule id `{rule_id}` not found in recall vault"));
+    }
+    let (outcome_pos, outcome_neg, status): (i64, i64, String) = conn
+        .query_row(
+            "SELECT outcome_pos, outcome_neg, status FROM rules WHERE id = ?1",
+            params![rule_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(FeedbackReport {
+        ok: true,
+        id: rule_id.to_string(),
+        outcome: norm_outcome,
+        outcome_pos,
+        outcome_neg,
+        status,
+    })
+}
+
+/// Ingest verified facts and falsified paths from `.baton/graph.json` directly into the recall vault
+/// (uses pure `serde_json` without sibling `ap-baton` dependency).
+pub fn sync_baton_graph(
+    db_path: &Path,
+    cwd: &Path,
+    baton_dir_opt: Option<&Path>,
+    scope: &str,
+    only_raw: &str,
+) -> Result<SyncBatonReport, String> {
+    let t0 = Instant::now();
+    let baton_dir = match baton_dir_opt {
+        Some(p) if !p.as_os_str().is_empty() => {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd.join(p)
+            }
+        }
+        _ => match std::env::var("BATON_HOME") {
+            Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
+            _ => cwd.join(".baton"),
+        },
+    };
+    let graph_file = if baton_dir.is_file() {
+        baton_dir.clone()
+    } else {
+        baton_dir.join("graph.json")
+    };
+    if !graph_file.is_file() {
+        return Err(format!(
+            "baton graph not found at {} (run `ap baton observe` / `hypothesis` first)",
+            graph_file.display()
+        ));
+    }
+    let raw = fs::read_to_string(&graph_file)
+        .map_err(|e| format!("failed to read {}: {e}", graph_file.display()))?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("corrupt baton graph {}: {e}", graph_file.display()))?;
+
+    let only_tags: Vec<String> = only_raw
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let want_all = only_tags.is_empty() || only_tags.iter().any(|k| k == "all" || k == "*");
+    let want_verified = want_all
+        || only_tags
+            .iter()
+            .any(|k| k == "verified" || k == "fact" || k == "pattern");
+    let want_falsified = want_all
+        || only_tags
+            .iter()
+            .any(|k| k == "falsified" || k == "deadend" || k == "negative");
+
+    let mut ev_refs: HashMap<String, String> = HashMap::new();
+    if let Some(ev_arr) = parsed.get("evidence").and_then(Value::as_array) {
+        for ev in ev_arr {
+            if let (Some(id), Some(rf)) = (
+                ev.get("id").and_then(Value::as_str),
+                ev.get("ref").and_then(Value::as_str),
+            ) {
+                if !rf.trim().is_empty() {
+                    ev_refs.insert(id.to_string(), rf.trim().to_string());
+                }
+            }
+        }
+    }
+
+    let _lock = acquire_vault_lock(db_path)?;
+    let mut conn = open_vault_inner(db_path, true).map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+
+    let norm_scope = normalize_scopes(scope);
+    let now = now_epoch();
+    let git_commit = git_head_short(cwd);
+    let mut imported = 0usize;
+    let mut verified_count = 0usize;
+    let mut falsified_count = 0usize;
+
+    if let Some(claims) = parsed.get("claims").and_then(Value::as_array) {
+        for c in claims {
+            let status = c.get("status").and_then(Value::as_str).unwrap_or("");
+            let claim_id = c.get("id").and_then(Value::as_str).unwrap_or("");
+            let statement = c
+                .get("statement")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if statement.is_empty() {
+                continue;
+            }
+            let kind = if status == "verified" && want_verified {
+                verified_count += 1;
+                "pattern"
+            } else if status == "falsified" && want_falsified {
+                falsified_count += 1;
+                "deadend"
+            } else {
+                continue;
+            };
+
+            let read_arr = |k: &str| -> Vec<String> {
+                c.get(k)
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let ev_ids = read_arr("evidence_ids");
+            let reb_ids = read_arr("rebuttal_ids");
+            let assumptions = read_arr("assumptions").join("; ");
+            let derived_constraint = read_arr("derived_constraints").join("; ");
+            let triggers_vec = read_arr("triggers");
+
+            let evidence_ref = if status == "falsified" {
+                reb_ids
+                    .iter()
+                    .chain(ev_ids.iter())
+                    .find_map(|id| ev_refs.get(id).cloned())
+                    .unwrap_or_default()
+            } else {
+                ev_ids
+                    .iter()
+                    .find_map(|id| ev_refs.get(id).cloned())
+                    .unwrap_or_default()
+            };
+
+            let src_file = if evidence_ref.starts_with("sieve:") || evidence_ref.is_empty() {
+                String::new()
+            } else {
+                let p = evidence_ref
+                    .rsplit_once(':')
+                    .map(|(a, _)| a)
+                    .unwrap_or(&evidence_ref);
+                normalize_source_file(p)
+            };
+            let src_hash = if src_file.is_empty() {
+                String::new()
+            } else {
+                hash_file_short(&resolve_provenance_path(cwd, &src_file)).unwrap_or_default()
+            };
+
+            let triggers = if !triggers_vec.is_empty() {
+                triggers_vec.join(",")
+            } else if !src_file.is_empty() {
+                src_file.clone()
+            } else {
+                tokenize_cjk_hybrid(statement)
+                    .split_whitespace()
+                    .filter(|t| t.chars().count() >= 3)
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let rule_text = if status == "falsified" && !derived_constraint.is_empty() {
+                format!("DO NOT RETRY: {statement} -> {derived_constraint}")
+            } else {
+                statement.to_string()
+            };
+
+            let mut id_h = Sha256::new();
+            id_h.update(format!("baton::{claim_id}::{norm_scope}::{rule_text}").as_bytes());
+            let rid = format!("{:x}", id_h.finalize())[..10].to_string();
+            let tokens = tokenize_cjk_hybrid(&format!(
+                "{} {rule_text} {derived_constraint} {kind} {}",
+                triggers.replace(',', " "),
+                norm_scope.replace(',', " ")
+            ));
+
+            tx.execute(
+                "INSERT INTO rules (id, kind, triggers, rule, search_tokens, hits, created_at, last_hit_at, source_file, source_hash, git_commit, scope, weight, section, origin, evidence_ref, assumptions, derived_constraint, outcome_pos, outcome_neg, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, 1.0, ?11, 'baton', ?12, ?13, ?14, 0, 0, 'active')
+                 ON CONFLICT(id) DO UPDATE SET
+                     kind=excluded.kind,
+                     triggers=excluded.triggers,
+                     rule=excluded.rule,
+                     search_tokens=excluded.search_tokens,
+                     source_file=excluded.source_file,
+                     source_hash=excluded.source_hash,
+                     git_commit=excluded.git_commit,
+                     scope=excluded.scope,
+                     section=excluded.section,
+                     evidence_ref=excluded.evidence_ref,
+                     assumptions=excluded.assumptions,
+                     derived_constraint=excluded.derived_constraint,
+                     status='active',
+                     origin='baton'",
+                params![
+                    rid,
+                    kind,
+                    triggers,
+                    rule_text,
+                    tokens,
+                    now,
+                    src_file,
+                    src_hash,
+                    git_commit,
+                    norm_scope,
+                    claim_id,
+                    evidence_ref,
+                    assumptions,
+                    derived_constraint
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = tx.execute("DELETE FROM rules_fts WHERE id = ?1", params![rid]);
+            tx.execute(
+                "INSERT INTO rules_fts (id, search_tokens) VALUES (?1, ?2)",
+                params![rid, tokens],
+            )
+            .map_err(|e| e.to_string())?;
+            upsert_rule_path_triggers(&tx, &rid, &triggers).map_err(|e| e.to_string())?;
+            imported += 1;
+        }
+    }
+
+    tx.commit().map_err(|e| e.to_string())?;
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    Ok(SyncBatonReport {
+        ok: true,
+        store: db_path.to_string_lossy().replace('\\', "/"),
+        baton_dir: baton_dir.to_string_lossy().replace('\\', "/"),
+        imported,
+        verified_count,
+        falsified_count,
+        elapsed_ms,
+    })
 }
 
 struct SyncEntryDraft {
@@ -1763,6 +2512,10 @@ pub fn sync_path(
         for oid in &old_ids {
             let _ = tx.execute("DELETE FROM rules WHERE id = ?1", params![oid]);
             let _ = tx.execute("DELETE FROM rules_fts WHERE id = ?1", params![oid]);
+            let _ = tx.execute(
+                "DELETE FROM rule_path_triggers WHERE rule_id = ?1",
+                params![oid],
+            );
         }
 
         let mut inserted_for_file = 0usize;
@@ -1831,6 +2584,7 @@ pub fn sync_path(
                 params![rid, tokens],
             )
             .map_err(|e| e.to_string())?;
+            upsert_rule_path_triggers(&tx, &rid, &norm_trig).map_err(|e| e.to_string())?;
             inserted_for_file += 1;
         }
 
@@ -2003,6 +2757,10 @@ pub fn verify_vault(
         for entry in &stale_entries {
             let n = conn.execute("DELETE FROM rules WHERE id = ?1", params![entry.id])?;
             let _ = conn.execute("DELETE FROM rules_fts WHERE id = ?1", params![entry.id]);
+            let _ = conn.execute(
+                "DELETE FROM rule_path_triggers WHERE rule_id = ?1",
+                params![entry.id],
+            );
             pruned_rules += n;
         }
     }
@@ -2097,12 +2855,40 @@ pub fn run_cli(args: &[String]) -> i32 {
         };
     }
 
+    if let SubCmd::SyncBaton {
+        baton_dir,
+        scope,
+        only,
+        json: as_json,
+    } = cli.subcmd
+    {
+        return match sync_baton_graph(&db_path, &cwd, baton_dir.as_deref(), &scope, &only) {
+            Ok(rep) => {
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                } else {
+                    println!(
+                        "[recall sync-baton] imported={} (verified={}, falsified={}) ({:.2}ms)",
+                        rep.imported, rep.verified_count, rep.falsified_count, rep.elapsed_ms
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                emit_err(as_json, &format!("[recall sync-baton] failed: {e}"));
+                1
+            }
+        };
+    }
+
     let want_json = matches!(
         cli.subcmd,
         SubCmd::Match { json: true, .. }
             | SubCmd::Verify { json: true, .. }
             | SubCmd::Stats { json: true }
             | SubCmd::Sync { json: true, .. }
+            | SubCmd::Feedback { json: true, .. }
+            | SubCmd::SyncBaton { json: true, .. }
     );
     let conn = match open_vault(&db_path) {
         Ok(c) => c,
@@ -2124,7 +2910,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             scope,
             weight,
             section,
-        } => match add_rule_full(
+            evidence_ref,
+            derived_constraint,
+            assumptions,
+        } => match add_rule_iosm(
             &conn,
             &cwd,
             &triggers,
@@ -2134,6 +2923,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             &scope,
             weight,
             &section,
+            &evidence_ref,
+            &derived_constraint,
+            &assumptions,
         ) {
             Ok(rid) => {
                 let mut extra = String::new();
@@ -2161,6 +2953,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             kind,
             scope,
             max_chars,
+            budget_tokens,
+            reserve_negative,
+            exclude_status,
             json: as_json,
         } => {
             let file_list: Vec<String> = files
@@ -2171,8 +2966,24 @@ pub fn run_cli(args: &[String]) -> i32 {
                 .collect();
             let kind_opt = (!kind.trim().is_empty()).then_some(kind.as_str());
             let scope_opt = (!scope.trim().is_empty()).then_some(scope.as_str());
-            match match_rules_scoped(
-                &conn, &cwd, &query, &file_list, top, kind_opt, scope_opt, max_chars,
+            let eff_max_chars = if max_chars > 0 {
+                max_chars
+            } else if budget_tokens > 0 {
+                budget_tokens * 4
+            } else {
+                0
+            };
+            match match_rules_iosm(
+                &conn,
+                &cwd,
+                &query,
+                &file_list,
+                top,
+                kind_opt,
+                scope_opt,
+                eff_max_chars,
+                reserve_negative,
+                &exclude_status,
             ) {
                 Ok((hits, elapsed_ms)) => {
                     let negative_constraints: Vec<&RuleMatch> =
@@ -2214,8 +3025,13 @@ pub fn run_cli(args: &[String]) -> i32 {
                             } else {
                                 format!(" [scope:{}]", h.scope)
                             };
+                            let dc_note = if h.derived_constraint.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" => {}", h.derived_constraint)
+                            };
                             println!(
-                                "- **[{}]**{scope_note} (`{}`): {}{stale_note}",
+                                "- **[{}]**{scope_note} (`{}`): {}{dc_note}{stale_note}",
                                 h.kind, h.triggers, h.rule
                             );
                         }
@@ -2244,7 +3060,29 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
             }
         }
-        SubCmd::Sync { .. } => unreachable!(),
+        SubCmd::Feedback {
+            id,
+            outcome,
+            note,
+            json: as_json,
+        } => match record_feedback(&conn, &id, &outcome, &note) {
+            Ok(rep) => {
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                } else {
+                    println!(
+                        "[recall feedback] id={} outcome={} pos={} neg={} status={}",
+                        rep.id, rep.outcome, rep.outcome_pos, rep.outcome_neg, rep.status
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                emit_err(as_json, &format!("[recall feedback] {e}"));
+                2
+            }
+        },
+        SubCmd::Sync { .. } | SubCmd::SyncBaton { .. } => unreachable!(),
         SubCmd::Verify {
             prune_stale,
             json: as_json,
@@ -2307,6 +3145,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             for rid in &stale_ids {
                 let _ = conn.execute("DELETE FROM rules WHERE id = ?1", params![rid]);
                 let _ = conn.execute("DELETE FROM rules_fts WHERE id = ?1", params![rid]);
+                let _ = conn.execute(
+                    "DELETE FROM rule_path_triggers WHERE rule_id = ?1",
+                    params![rid],
+                );
             }
             println!("[recall] pruned {} stale zero-hit rules.", stale_ids.len());
             0
@@ -2961,6 +3803,193 @@ mod tests {
             let _ = fs::remove_dir(sub.join("ext_junc"));
             let _ = fs::remove_dir(sub.join("self_loop"));
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recall_iosm_feedback_negative_slot_sync_baton_and_two_phase_index() {
+        let dir = std::env::temp_dir().join(format!("ap_recall_iosm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".baton")).unwrap();
+        let db = dir.join(".recall").join("vault.db");
+        let conn = open_vault(&db).unwrap();
+
+        // 1. Empirical utility feedback convergence + obsolete suppression
+        let id_a = add_rule_iosm(
+            &conn,
+            &dir,
+            "src/pool/*,timeout_504",
+            "Retry pool middleware leaks connections on 429",
+            "gotcha",
+            "",
+            "backend",
+            1.0,
+            "",
+            "src/pool/retry.rs:12",
+            "",
+            "retry_max=3",
+        )
+        .unwrap();
+        let id_b = add_rule_iosm(
+            &conn,
+            &dir,
+            "src/pool/*,timeout_504",
+            "Order transaction holds row lock across external RPC call",
+            "gotcha",
+            "",
+            "backend",
+            1.0,
+            "",
+            "src/pool/order_tx.rs:88",
+            "Release DB tx before HTTP dispatch",
+            "",
+        )
+        .unwrap();
+        for _ in 0..4 {
+            record_feedback(&conn, &id_a, "unhelpful", "").unwrap();
+            record_feedback(&conn, &id_b, "helpful", "").unwrap();
+        }
+        let (hits, _) = match_rules_iosm(
+            &conn,
+            &dir,
+            "timeout_504 pool",
+            &["src/pool/order_tx.rs".into()],
+            2,
+            None,
+            Some("backend"),
+            0,
+            Some(0),
+            "obsolete",
+        )
+        .unwrap();
+        assert_eq!(hits[0].id, id_b, "helpful rule must outrank unhelpful rule");
+        assert_eq!(hits[0].outcome_pos, 4);
+        assert_eq!(
+            hits[0].derived_constraint,
+            "Release DB tx before HTTP dispatch"
+        );
+
+        // Mark id_a obsolete -> excluded completely
+        record_feedback(&conn, &id_a, "obsolete", "").unwrap();
+        let (hits_after, _) = match_rules_iosm(
+            &conn,
+            &dir,
+            "timeout_504 pool",
+            &["src/pool/order_tx.rs".into()],
+            5,
+            None,
+            Some("backend"),
+            0,
+            Some(0),
+            "obsolete",
+        )
+        .unwrap();
+        assert!(hits_after.iter().all(|h| h.id != id_a));
+
+        // 2. Negative-slot guarantee against high-BM25 notes
+        for i in 0..5 {
+            add_rule_full(
+                &conn,
+                &dir,
+                "cache_ttl,redis_evict",
+                &format!("Cache TTL tuning note #{i}: cache_ttl redis_evict cache_ttl redis_evict"),
+                "note",
+                "",
+                "cache",
+                1.5,
+                "",
+            )
+            .unwrap();
+        }
+        let dead_id = add_rule_iosm(
+            &conn,
+            &dir,
+            "cache_ttl",
+            "DO NOT disable pipeline batching during redis_evict spikes",
+            "deadend",
+            "",
+            "cache",
+            1.0,
+            "",
+            "sieve:aa11bb:L10-L20",
+            "Keep pipeline batching enabled",
+            "",
+        )
+        .unwrap();
+        let (res_hits, _) = match_rules_iosm(
+            &conn,
+            &dir,
+            "cache_ttl redis_evict",
+            &[],
+            3,
+            None,
+            Some("cache"),
+            0,
+            Some(1),
+            "obsolete",
+        )
+        .unwrap();
+        assert_eq!(res_hits.len(), 3);
+        assert!(
+            res_hits.iter().any(|h| h.id == dead_id),
+            "reserve_negative=1 must guarantee deadend slot in top-3"
+        );
+
+        // 3. sync_baton_graph ingests verified & falsified claims idempotently
+        let graph_json = json!({
+            "schema_version": 1,
+            "updated_at": "2026-12-01T00:00:00Z",
+            "next_seq": 3,
+            "evidence": [
+                { "id": "ev_001", "kind": "test_result", "summary": "body closed", "ref": "sieve:beef01:L1-L9", "created_at": "2026-12-01T00:00:00Z" }
+            ],
+            "claims": [
+                {
+                    "id": "h_001", "revision": 2, "kind": "falsified_path", "status": "falsified",
+                    "statement": "Retry middleware leaks sockets",
+                    "rebuttal_ids": ["ev_001"],
+                    "derived_constraints": ["Inspect order_tx instead of retry middleware"],
+                    "triggers": ["src/retry.rs", "socket_leak"],
+                    "updated_at": "2026-12-01T00:00:00Z"
+                },
+                {
+                    "id": "h_002", "revision": 2, "kind": "verified_fact", "status": "verified",
+                    "statement": "DB pool max_size is capped at 32",
+                    "evidence_ids": ["ev_001"],
+                    "triggers": ["src/pool.rs", "db_pool"],
+                    "updated_at": "2026-12-01T00:00:00Z"
+                }
+            ],
+            "next_constraints": []
+        });
+        fs::write(
+            dir.join(".baton").join("graph.json"),
+            serde_json::to_string_pretty(&graph_json).unwrap(),
+        )
+        .unwrap();
+        let rep = sync_baton_graph(&db, &dir, None, "ops", "verified,falsified").unwrap();
+        assert_eq!(rep.imported, 2);
+        assert_eq!(rep.verified_count, 1);
+        assert_eq!(rep.falsified_count, 1);
+
+        let (baton_hits, _) = match_rules_iosm(
+            &conn,
+            &dir,
+            "socket_leak",
+            &["src/retry.rs".into()],
+            3,
+            Some("deadend"),
+            Some("ops"),
+            0,
+            Some(0),
+            "obsolete",
+        )
+        .unwrap();
+        assert_eq!(baton_hits.len(), 1);
+        assert!(baton_hits[0].rule.contains("DO NOT RETRY"));
+        assert_eq!(baton_hits[0].evidence_ref, "sieve:beef01:L1-L9");
+
+        drop(conn);
         let _ = fs::remove_dir_all(&dir);
     }
 }

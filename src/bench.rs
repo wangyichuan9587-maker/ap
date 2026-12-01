@@ -467,6 +467,336 @@ fn bench_atlas_probe_splice(tmp: &Path) -> (Value, Value, Value) {
     (atlas_res, probe_res, splice_res)
 }
 
+fn bench_iosm(tmp: &Path) -> Value {
+    use ap_baton::graph::{
+        add_evidence, add_hypothesis, find_deadend_collisions, render_handoff_with_graph,
+        revise_claim, verify_graph_drift, ClaimStatus, EvidenceKind, InvestigationGraph,
+        ReviseOpts,
+    };
+
+    // 1. Baton graph handoff, transitive drift invalidation & dead-end collision
+    let g_dir = tmp.join("iosm_baton");
+    let _ = fs::create_dir_all(&g_dir);
+    let f1 = g_dir.join("pool.rs");
+    let f2 = g_dir.join("retry.rs");
+    let _ = fs::write(&f1, "pub const MAX_POOL: usize = 32;\n");
+    let _ = fs::write(&f2, "pub const MAX_RETRY: usize = 3;\n");
+
+    let mut graph = InvestigationGraph::default();
+    let mut ev_ids = Vec::new();
+    for i in 0..30usize {
+        let rf = if i == 0 {
+            "pool.rs:1".to_string()
+        } else if i == 1 {
+            "retry.rs:1".to_string()
+        } else {
+            format!("sieve:ev{i:04}:L1-L20")
+        };
+        let ev = add_evidence(
+            &mut graph,
+            &g_dir,
+            &format!("Observed metric #{i}: worker pool latency spike under batch flush"),
+            if i < 2 {
+                EvidenceKind::FileSlice
+            } else {
+                EvidenceKind::SieveArchive
+            },
+            &rf,
+            None,
+            "bench",
+        );
+        ev_ids.push(ev.id);
+    }
+
+    let mut h_ids: Vec<String> = Vec::new();
+    for i in 0..15usize {
+        let deps = if i == 12 {
+            vec![h_ids[0].clone()]
+        } else {
+            vec![]
+        };
+        let (h, _) = add_hypothesis(
+            &mut graph,
+            &format!(
+                "Hypothesis #{i}: connection leak or lock contention in service module_{i:02}"
+            ),
+            vec![ev_ids[i % ev_ids.len()].clone()],
+            vec![format!("mode_{i}=enabled")],
+            deps,
+            "",
+            Some(0.65),
+            vec![format!("src/module_{i:02}.rs"), format!("err_{i:02}")],
+            "bench",
+        );
+        if i < 5 {
+            let _ = revise_claim(
+                &mut graph,
+                &h.id,
+                ReviseOpts {
+                    status: Some(ClaimStatus::Verified),
+                    ..Default::default()
+                },
+            );
+        } else if i < 12 {
+            let _ = revise_claim(
+                &mut graph,
+                &h.id,
+                ReviseOpts {
+                    status: Some(ClaimStatus::Falsified),
+                    add_rebuttals: vec![ev_ids[(i + 15) % ev_ids.len()].clone()],
+                    constraint: (i < 11).then(|| {
+                        format!("Constraint #{i}: release db lock before external HTTP call")
+                    }),
+                    reason: Some("reproduced clean under isolation test".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        h_ids.push(h.id);
+    }
+
+    // Mutate both watched files to test direct + transitive drift invalidation
+    let _ = fs::write(&f1, "pub const MAX_POOL: usize = 64;\n");
+    let _ = fs::write(&f2, "pub const MAX_RETRY: usize = 5;\n");
+
+    let state = ap_baton::BatonState {
+        goal: "Eliminate sporadic 504 timeouts under concurrent batch load".into(),
+        constraints: vec!["Keep p95 < 100ms".into(), "Zero schema breaks".into()],
+        next_step: "Inspect order_tx lock scope".into(),
+        ..Default::default()
+    };
+
+    let t_b = Instant::now();
+    let gdr = verify_graph_drift(&mut graph, &g_dir);
+    let md = render_handoff_with_graph(&state, Some(&graph), None, Some(&gdr), 480);
+    let collisions = find_deadend_collisions(
+        &graph,
+        "Hypothesis #5: connection leak or lock contention in service module_05",
+        &["src/module_05.rs".into()],
+    );
+    let baton_ms = (t_b.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let handoff_tokens_est = md.len().div_ceil(4);
+    let invalidated_ok = gdr.invalidated_claims.len() >= 3
+        && graph
+            .claims
+            .iter()
+            .filter(|c| c.status == ClaimStatus::Falsified)
+            .count()
+            == 7;
+
+    // 2. Recall scale latency (10,000 rules via two-phase FTS5 + rule_path_triggers)
+    let db_10k = tmp.join("recall_10k.db");
+    let conn_10k = ap_recall::open_vault(&db_10k).unwrap();
+    {
+        let _ = conn_10k.execute_batch("BEGIN IMMEDIATE");
+        let mut ins_r = conn_10k
+            .prepare(
+                "INSERT INTO rules (id, kind, triggers, rule, search_tokens, hits, created_at, last_hit_at, source_file, source_hash, git_commit, scope, weight, section, origin, evidence_ref, assumptions, derived_constraint, outcome_pos, outcome_neg, status) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 1764000000, 0, '', '', '', ?6, 1.0, '', 'bench', '', '', '', 0, 0, 'active')",
+            )
+            .unwrap();
+        let mut ins_f = conn_10k
+            .prepare("INSERT INTO rules_fts (id, search_tokens) VALUES (?1, ?2)")
+            .unwrap();
+        let mut ins_p = conn_10k
+            .prepare("INSERT INTO rule_path_triggers (rule_id, trigger_norm, prefix) VALUES (?1, ?2, ?3)")
+            .unwrap();
+        for i in 0..10_000usize {
+            let rid = format!("r{i:09}");
+            let kind = if i % 7 == 0 { "deadend" } else { "gotcha" };
+            let trig = format!("svc/mod_{i}/*,sym_{i}");
+            let rule = if i % 4 == 0 {
+                format!("模块 {i} 重试前需检查幂等键并避免在事务内发起外部请求 sym_{i}")
+            } else {
+                format!("Module {i} requires idempotency guard and bounded timeout on sym_{i}")
+            };
+            let toks = format!("svc mod_{i} sym_{i} module {i} idempotency guard timeout {kind}");
+            let _ = ins_r.execute(rusqlite::params![rid, kind, trig, rule, toks, "scale"]);
+            let _ = ins_f.execute(rusqlite::params![rid, toks]);
+            let _ = ins_p.execute(rusqlite::params![
+                rid,
+                format!("svc/mod_{i}/*"),
+                format!("svc/mod_{i}")
+            ]);
+        }
+        let _ = conn_10k.execute_batch("COMMIT");
+    }
+    let mut lat_10k = Vec::with_capacity(20);
+    let mut acc_10k = 0usize;
+    for k in 0..20usize {
+        let target = k * 491 + 17;
+        let (hits, ms) = ap_recall::match_rules_iosm(
+            &conn_10k,
+            tmp,
+            &format!("timeout bug on sym_{target}"),
+            &[format!("svc/mod_{target}/handler.rs")],
+            3,
+            None,
+            Some("scale"),
+            0,
+            Some(1),
+            "obsolete",
+        )
+        .unwrap();
+        lat_10k.push(ms);
+        if hits
+            .first()
+            .is_some_and(|h| h.id == format!("r{target:09}"))
+        {
+            acc_10k += 1;
+        }
+    }
+    lat_10k.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med_10k = (lat_10k[lat_10k.len() / 2] * 100.0).round() / 100.0;
+    let p95_10k =
+        (lat_10k[(lat_10k.len() * 95 / 100).min(lat_10k.len() - 1)] * 100.0).round() / 100.0;
+
+    // 3. Negative-slot guarantee benchmark (20 queries where deadend competes vs 5 high-BM25 notes)
+    let db_neg = tmp.join("recall_neg.db");
+    let conn_neg = ap_recall::open_vault(&db_neg).unwrap();
+    for i in 0..5usize {
+        let _ = ap_recall::add_rule_full(
+            &conn_neg,
+            tmp,
+            "cache_ttl,redis_evict",
+            &format!("Verbose cache note #{i}: cache_ttl redis_evict cache_ttl redis_evict"),
+            "note",
+            "",
+            "neg",
+            1.5,
+            "",
+        );
+    }
+    let dead_id = ap_recall::add_rule_iosm(
+        &conn_neg,
+        tmp,
+        "cache_ttl",
+        "DO NOT disable pipeline batching during redis_evict spikes",
+        "deadend",
+        "",
+        "neg",
+        1.0,
+        "",
+        "sieve:neg01:L1-L8",
+        "Keep pipeline batching enabled",
+        "",
+    )
+    .unwrap();
+    let mut neg_surfaced = 0usize;
+    let mut neg_toks = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let (hits, _) = ap_recall::match_rules_iosm(
+            &conn_neg,
+            tmp,
+            "cache_ttl redis_evict",
+            &[],
+            3,
+            None,
+            Some("neg"),
+            0,
+            Some(1),
+            "obsolete",
+        )
+        .unwrap();
+        if hits.iter().any(|h| h.id == dead_id) {
+            neg_surfaced += 1;
+        }
+        let chars: usize = hits.iter().map(|h| h.rule.len() + 8).sum();
+        neg_toks.push(chars.div_ceil(4));
+    }
+    let avg_neg_tok = (neg_toks.iter().sum::<usize>() as f64 / neg_toks.len().max(1) as f64 * 10.0)
+        .round()
+        / 10.0;
+
+    // 4. Empirical utility feedback rank convergence benchmark
+    let db_fb = tmp.join("recall_fb.db");
+    let conn_fb = ap_recall::open_vault(&db_fb).unwrap();
+    let rule_a = ap_recall::add_rule_full(
+        &conn_fb,
+        tmp,
+        "pool_lock,order_tx",
+        "Stale hypothesis: increase HTTP retry delay to fix order_tx",
+        "gotcha",
+        "",
+        "fb",
+        1.0,
+        "",
+    )
+    .unwrap();
+    let rule_b = ap_recall::add_rule_full(
+        &conn_fb,
+        tmp,
+        "pool_lock,order_tx",
+        "Verified fix: release order_tx row lock before outbound HTTP call",
+        "gotcha",
+        "",
+        "fb",
+        1.0,
+        "",
+    )
+    .unwrap();
+    for _ in 0..5 {
+        let _ = ap_recall::record_feedback(&conn_fb, &rule_a, "unhelpful", "");
+        let _ = ap_recall::record_feedback(&conn_fb, &rule_b, "helpful", "");
+    }
+    let (fb_hits, _) = ap_recall::match_rules_iosm(
+        &conn_fb,
+        tmp,
+        "pool_lock order_tx",
+        &[],
+        2,
+        None,
+        Some("fb"),
+        0,
+        Some(0),
+        "obsolete",
+    )
+    .unwrap();
+    let helpful_ranked_first = fb_hits.first().is_some_and(|h| h.id == rule_b);
+    let _ = ap_recall::record_feedback(&conn_fb, &rule_a, "obsolete", "");
+    let (fb_after_obs, _) = ap_recall::match_rules_iosm(
+        &conn_fb,
+        tmp,
+        "pool_lock order_tx",
+        &[],
+        5,
+        None,
+        Some("fb"),
+        0,
+        Some(0),
+        "obsolete",
+    )
+    .unwrap();
+    let obsolete_suppressed = fb_after_obs.iter().all(|h| h.id != rule_a);
+
+    json!({
+        "baton_graph_handoff": {
+            "evidence_nodes": 30,
+            "claim_nodes": 15,
+            "handoff_tokens_est": handoff_tokens_est,
+            "under_500_token_budget": handoff_tokens_est <= 480,
+            "drift_and_render_latency_ms": baton_ms,
+            "transitive_invalidation_ok": invalidated_ok,
+            "deadend_collision_detected": !collisions.is_empty(),
+        },
+        "recall_scale_10k_rules": {
+            "vault_rules": 10000,
+            "top1_recall_accuracy": format!("{acc_10k}/20 ({}%)", acc_10k * 5),
+            "median_query_latency_ms": med_10k,
+            "p95_query_latency_ms": p95_10k,
+        },
+        "recall_negative_slot": {
+            "queries": 20,
+            "deadend_surface_rate_pct": (neg_surfaced as f64 / 20.0 * 1000.0).round() / 10.0,
+            "avg_injected_tokens": avg_neg_tok,
+        },
+        "recall_feedback_rank": {
+            "helpful_ranked_first": helpful_ranked_first,
+            "obsolete_suppressed": obsolete_suppressed,
+        }
+    })
+}
+
 pub fn run_bench(out_path: &Path) -> i32 {
     let tmp = std::env::temp_dir().join(format!("ap_bench_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);
@@ -474,6 +804,7 @@ pub fn run_bench(out_path: &Path) -> i32 {
     let sieve_res = bench_sieve(&tmp);
     let recall_res = bench_recall(&tmp);
     let (atlas_res, probe_res, splice_res) = bench_atlas_probe_splice(&tmp);
+    let iosm_res = bench_iosm(&tmp);
     let _ = fs::remove_dir_all(&tmp);
 
     let mut idle_tokens = serde_json::Map::new();
@@ -498,6 +829,7 @@ pub fn run_bench(out_path: &Path) -> i32 {
         "atlas_real_scan_benchmark": atlas_res,
         "probe_microscope_benchmark": probe_res,
         "splice_surgeon_benchmark": splice_res,
+        "iosm_memory_benchmarks": iosm_res,
     });
 
     let pretty = serde_json::to_string_pretty(&report).unwrap_or_default();

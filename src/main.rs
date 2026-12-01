@@ -270,7 +270,37 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
         "pi" => return Some(pi_patch::run_cli(&sub_argv)),
         "profile" => return Some(profile::run_cli(&sub_argv)),
         "sieve" => Some(ap_sieve::run_cli(&sub_argv)),
-        "baton" => Some(ap_baton::run_cli(&sub_argv)),
+        "baton" => {
+            if !is_help && tail_args.first().map(String::as_str) == Some("promote") {
+                let mut recall_argv = vec!["recall".to_string()];
+                let mut post_args = Vec::new();
+                let mut idx = 1usize;
+                while idx < tail_args.len() {
+                    let arg = &tail_args[idx];
+                    if arg == "--store" {
+                        if let Some(v) = tail_args.get(idx + 1) {
+                            recall_argv.push("--store".to_string());
+                            recall_argv.push(v.clone());
+                            idx += 2;
+                            continue;
+                        }
+                    } else if arg.starts_with("--store=") {
+                        recall_argv.push(arg.clone());
+                        idx += 1;
+                        continue;
+                    }
+                    post_args.push(arg.clone());
+                    idx += 1;
+                }
+                recall_argv.push("sync-baton".to_string());
+                recall_argv.extend(post_args);
+                stats_kind = "baton";
+                stats_sub = Some("promote");
+                Some(ap_recall::run_cli(&recall_argv))
+            } else {
+                Some(ap_baton::run_cli(&sub_argv))
+            }
+        }
         "recall" => Some(ap_recall::run_cli(&sub_argv)),
         "guard" => Some(ap_guard::run_cli(&sub_argv)),
         "atlas" => Some(ap_atlas::run_cli(&sub_argv)),
