@@ -305,6 +305,11 @@ impl ProbeJobGuard {
     }
 }
 
+#[cfg(not(windows))]
+impl Drop for ProbeJobGuard {
+    fn drop(&mut self) {}
+}
+
 pub(crate) fn run_cmd_with_timeout(
     cmd: &mut Command,
     timeout: Duration,

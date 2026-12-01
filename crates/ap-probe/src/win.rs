@@ -487,6 +487,7 @@ pub fn resolve_windows_exe_candidate(raw_exe: &str) -> String {
     expanded
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_ms_os_pipe(name_low: &str) -> bool {
     let short = name_low
         .trim_start_matches(r"\\.\pipe\")
@@ -549,6 +550,7 @@ pub(crate) fn is_ms_os_pipe(name_low: &str) -> bool {
         || short.starts_with("windows_")
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_ms_os_path(path_low: &str) -> bool {
     path_low.starts_with(r"c:\windows\system32\")
         || path_low.starts_with(r"c:\windows\syswow64\")
@@ -565,6 +567,7 @@ pub(crate) fn is_ms_os_path(path_low: &str) -> bool {
         || path_low.contains(r"\syswow64\svchost.exe")
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_ms_os_rpc(binding_low: &str, ann_low: &str, weak_pipe: bool) -> bool {
     if weak_pipe {
         return false;
