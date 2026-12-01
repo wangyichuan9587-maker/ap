@@ -96,8 +96,16 @@ pub(crate) fn write_file_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()>
     let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("splice");
     let tmp = parent.join(format!(".{fname}.ap_tmp.{}.{seq}", std::process::id()));
     let mut f = fs::File::create(&tmp)?;
-    f.write_all(bytes)?;
+    if let Err(e) = f.write_all(bytes) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     drop(f);
+    // The temp file is created with default permissions; carry over the original
+    // file's mode so edits and restores don't drop e.g. the executable bit.
+    #[cfg(unix)]
+    let _ = fs::metadata(dst).and_then(|meta| fs::set_permissions(&tmp, meta.permissions()));
     if let Err(e) = replace_atomic_os(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -1619,5 +1627,24 @@ mod tests {
             "UTF-8 BOM json & UTF-16 BOM py must pass check: {:?}",
             chk.issues
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_preserves_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ap_splice_perm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("deploy.sh");
+        fs::write(&fp, "#!/bin/sh\necho old\n").unwrap();
+        fs::set_permissions(&fp, fs::Permissions::from_mode(0o755)).unwrap();
+
+        write_file_atomic(&fp, b"#!/bin/sh\necho new\n").unwrap();
+
+        assert_eq!(fs::read_to_string(&fp).unwrap(), "#!/bin/sh\necho new\n");
+        let mode = fs::metadata(&fp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

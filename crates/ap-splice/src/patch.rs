@@ -284,6 +284,22 @@ fn extract_unified_hunk_hint(hdr: &str) -> Option<String> {
     Some(format!("{lo}-{hi}"))
 }
 
+/// `--- ` starts a new file only as part of a `--- ` / `+++ ` / `@@` header triple.
+fn is_unified_file_header(lines: &[&str], i: usize) -> bool {
+    lines[i].starts_with("--- ")
+        && lines.get(i + 1).is_some_and(|l| l.starts_with("+++ "))
+        && lines.get(i + 2).is_some_and(|l| l.starts_with("@@ "))
+}
+
+/// A hunk that only adds lines has nothing to anchor on. Dropping it would report
+/// success while losing the edit, so fail loudly instead.
+fn context_free_hunk_error(path: &str) -> String {
+    format!(
+        "Hunk for `{path}` only adds lines and has no context or removed lines, so its \
+         position is unknown. Regenerate it with at least one context line (e.g. `git diff -U3`)."
+    )
+}
+
 fn parse_unified_diff(raw_diff: &str) -> Result<Vec<EditOp>, String> {
     let norm = raw_diff.replace("\r\n", "\n");
     let lines: Vec<&str> = norm.split('\n').collect();
@@ -316,9 +332,11 @@ fn parse_unified_diff(raw_diff: &str) -> Result<Vec<EditOp>, String> {
             let mut new_buf = Vec::new();
             while i < lines.len() {
                 let hl = lines[i];
+                // A deleted `-- comment` line (SQL/Lua/Haskell) shows up as `--- comment`,
+                // and an added `++x` line as `+++x`, so only treat `--- ` as the start of the
+                // next file when it is followed by `+++ ` and then a hunk header.
                 if hl.starts_with("diff --git ")
-                    || hl.starts_with("--- ")
-                    || hl.starts_with("+++ ")
+                    || is_unified_file_header(&lines, i)
                     || (hl.starts_with("@@ ") && hl[3..].contains("@@"))
                 {
                     break;
@@ -364,6 +382,8 @@ fn parse_unified_diff(raw_diff: &str) -> Result<Vec<EditOp>, String> {
                     all: false,
                     line_hint: hunk_hint,
                 });
+            } else if !new_buf.is_empty() {
+                return Err(context_free_hunk_error(&cur_path));
             }
             continue;
         }
@@ -478,6 +498,8 @@ fn parse_codex_patch(raw: &str) -> Result<Vec<EditOp>, String> {
                             all: false,
                             line_hint: hunk_hint,
                         });
+                    } else if !new_buf.is_empty() {
+                        return Err(context_free_hunk_error(&path));
                     }
                     continue;
                 }
@@ -1302,5 +1324,37 @@ mod tests {
         assert_eq!(ops[1].new, "fn init() {}");
         assert_eq!(ops[2].op, "delete_symbol");
         assert_eq!(ops[2].symbol, "legacy");
+    }
+
+    #[test]
+    fn unified_diff_keeps_deleted_double_dash_comment_lines_in_hunk() {
+        let diff = "--- a/q.sql\n+++ b/q.sql\n@@ -1,3 +1,3 @@\n SELECT 1;\n--- old note\n+-- new note\n SELECT 2;\n";
+        let ops = parse_edit_spec(diff).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].path, "q.sql");
+        assert_eq!(ops[0].old, "SELECT 1;\n-- old note\nSELECT 2;");
+        assert_eq!(ops[0].new, "SELECT 1;\n-- new note\nSELECT 2;");
+    }
+
+    #[test]
+    fn unified_diff_added_triple_plus_line_does_not_switch_file() {
+        let diff = "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,3 @@\n one\n+++ counter\n two\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-x\n+y\n";
+        let ops = parse_edit_spec(diff).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].path, "a.txt");
+        assert_eq!(ops[0].new, "one\n++ counter\ntwo");
+        assert_eq!(ops[1].path, "b.txt");
+        assert_eq!(ops[1].old, "x");
+    }
+
+    #[test]
+    fn context_free_add_only_hunks_error_instead_of_being_dropped() {
+        let diff = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\n@@ -5,0 +6 @@\n+appended\n";
+        let err = parse_edit_spec(diff).unwrap_err();
+        assert!(err.contains("a.txt"), "{err}");
+
+        let codex = "*** Begin Patch\n*** Update File: a.txt\n@@\n+appended\n*** End Patch\n";
+        let err = parse_edit_spec(codex).unwrap_err();
+        assert!(err.contains("a.txt"), "{err}");
     }
 }
