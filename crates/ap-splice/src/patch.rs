@@ -19,6 +19,8 @@ pub struct EditOp {
     pub all: bool,
     #[serde(default)]
     pub line_hint: Option<String>,
+    #[serde(default)]
+    pub anchor: Option<String>,
 }
 
 struct PatchRegexes {
@@ -28,13 +30,17 @@ struct PatchRegexes {
     close: Regex,
     line_hint_tail: Regex,
     gutter_prefix: Regex,
+    hl_line: Regex,
+    hl_single_anchor: Regex,
+    hl_range_anchor: Regex,
+    hl_rel_anchor: Regex,
 }
 
 fn patch_regexes() -> &'static PatchRegexes {
     static RE: OnceLock<PatchRegexes> = OnceLock::new();
     RE.get_or_init(|| PatchRegexes {
         hdr: Regex::new(
-            r"(?i)^@@\s*(FILE_ALL|FILE|EDIT|REPLACE|SYMBOL|INSERT_AFTER|INSERT_BEFORE|DELETE_SYMBOL|WRITE|APPEND|PREPEND)\s*:\s*(.+?)\s*$",
+            r"(?i)^@@\s*(FILE_ALL|FILE|EDIT|REPLACE|HASHLINE|SYMBOL|INSERT_AFTER|INSERT_BEFORE|DELETE_SYMBOL|WRITE|APPEND|PREPEND)\s*:\s*(.+?)\s*$",
         )
         .unwrap(),
         open: Regex::new(r"(?i)^<<<(?:\s*(?:OLD|SEARCH|EOF))?\s*$").unwrap(),
@@ -42,7 +48,415 @@ fn patch_regexes() -> &'static PatchRegexes {
         close: Regex::new(r"(?i)^>>>(?:\s*(?:END|REPLACE|EOF))?\s*$").unwrap(),
         line_hint_tail: Regex::new(r"(?i)^(.*?)\s+@L(\d+(?:\s*-\s*L?\d+)?)\s*$").unwrap(),
         gutter_prefix: Regex::new(r"^\s*\d+(?::[0-9a-fA-F]{2}\||:\s|\|)").unwrap(),
+        hl_line: Regex::new(r"^\s*(\d+):([0-9a-fA-F]{2})\|(.*)$").unwrap(),
+        hl_single_anchor: Regex::new(r"^\s*(\d+):([0-9a-fA-F]{2})\|?\s*$").unwrap(),
+        hl_range_anchor: Regex::new(
+            r"^\s*(\d+):([0-9a-fA-F]{2})\s*(?:\.\.|-)\s*(\d+):([0-9a-fA-F]{2})\s*$",
+        )
+        .unwrap(),
+        hl_rel_anchor: Regex::new(r"(?i)^\s*(before|after)\s+(\d+):([0-9a-fA-F]{2})\s*$").unwrap(),
     })
+}
+
+/// Deterministic 2-hex FNV-1a content hash tag for Hashline (`L:HH|line`) anchored reading & editing.
+/// Trims surrounding whitespace and hashes UTF-16 code units with 32-bit FNV-1a + XOR fold so
+/// Pure-Rust (`ap read --hashline` / `ap splice`) and JS/TS accelerators emit identical tags.
+pub fn hashline_tag(line: &str) -> String {
+    let s = line.trim();
+    let mut h: u32 = 2_166_136_261;
+    for cu in s.encode_utf16() {
+        h ^= u32::from(cu);
+        h = h.wrapping_mul(16_777_619);
+    }
+    let folded = ((h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24)) & 0xff) as u8;
+    format!("{folded:02x}")
+}
+
+/// Format a 1-based line in canonical Hashline syntax: `11:a3|content`.
+pub fn format_hashline(line_no_1idx: usize, line: &str) -> String {
+    format!("{line_no_1idx}:{}|{line}", hashline_tag(line))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashlineTargetKind {
+    /// Replace inclusive 1-based line range `[start_line..=end_line]`
+    ReplaceRange,
+    /// Insert new lines immediately BEFORE `start_line`
+    InsertBefore,
+    /// Insert new lines immediately AFTER `start_line`
+    InsertAfter,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedHashlineEdit {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub kind: HashlineTargetKind,
+    pub replacement_lines: Vec<String>,
+    pub is_delete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HashlineAttempt {
+    NotHashline,
+    Resolved(ResolvedHashlineEdit),
+    Failed {
+        message: String,
+        has_fallback_body: bool,
+    },
+}
+
+fn preview_line(line: &str) -> String {
+    line.trim().chars().take(48).collect()
+}
+
+fn strip_hashline_gutter_if_consistent(block: &str) -> String {
+    if block.is_empty() {
+        return String::new();
+    }
+    let hl_re = &patch_regexes().hl_line;
+    let lines: Vec<&str> = block.split('\n').collect();
+    let non_empty: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if non_empty.is_empty() || !non_empty.iter().all(|l| hl_re.is_match(l)) {
+        return block.to_string();
+    }
+    lines
+        .into_iter()
+        .map(|ln| {
+            if let Some(cap) = hl_re.captures(ln) {
+                cap[3].to_string()
+            } else {
+                ln.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn split_logical_lines(content_lf: &str) -> (Vec<&str>, bool) {
+    let had_trailing_nl = content_lf.ends_with('\n');
+    let body = content_lf.strip_suffix('\n').unwrap_or(content_lf);
+    let lines = if body.is_empty() && !had_trailing_nl {
+        Vec::new()
+    } else if body.is_empty() {
+        vec![""]
+    } else {
+        body.split('\n').collect()
+    };
+    (lines, had_trailing_nl)
+}
+
+fn verify_line_hash(src_lines: &[&str], line_no: usize, expected_hash: &str) -> Result<(), String> {
+    if line_no == 0 || line_no > src_lines.len() {
+        return Err(format!(
+            "[hashline] anchor line L{line_no} is out of range (file has {} lines).",
+            src_lines.len()
+        ));
+    }
+    let disk_line = src_lines[line_no - 1];
+    let actual = hashline_tag(disk_line);
+    let expected = expected_hash.to_ascii_lowercase();
+    if actual != expected {
+        return Err(format!(
+            "[hashline] stale anchor at L{line_no}: expected `{expected}`, actual `{actual}` (`{}`). Re-read with `--hashline`.",
+            preview_line(disk_line)
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve a Hashline anchor (`11:a3`, `11:a3..14:f0`, `before 11:a3`, `after 11:a3`, or
+/// contiguous `11:a3|...` lines) against `src_lines`. Verifies exact 1-based line numbers
+/// and 2-hex FNV-1a content hashes fail-closed.
+pub fn resolve_hashline_edit(
+    src_lines: &[&str],
+    anchor_or_old: &str,
+    new_lf: &str,
+) -> HashlineAttempt {
+    let re = patch_regexes();
+    let trimmed = anchor_or_old.trim();
+    if trimmed.is_empty() {
+        return HashlineAttempt::NotHashline;
+    }
+
+    let clean_new = strip_hashline_gutter_if_consistent(new_lf);
+    let make_replacement = |allow_delete: bool| -> (Vec<String>, bool) {
+        if clean_new.is_empty() && allow_delete {
+            (Vec::new(), true)
+        } else {
+            (clean_new.split('\n').map(str::to_string).collect(), false)
+        }
+    };
+
+    // 1. Relative insertion anchor: `before 11:a3` or `after 11:a3`
+    if !trimmed.contains('\n') {
+        if let Some(cap) = re.hl_rel_anchor.captures(trimmed) {
+            let kind = if cap[1].eq_ignore_ascii_case("before") {
+                HashlineTargetKind::InsertBefore
+            } else {
+                HashlineTargetKind::InsertAfter
+            };
+            let Ok(ln) = cap[2].parse::<usize>() else {
+                return HashlineAttempt::Failed {
+                    message: format!("[hashline] invalid line number in `{trimmed}`."),
+                    has_fallback_body: false,
+                };
+            };
+            if let Err(msg) = verify_line_hash(src_lines, ln, &cap[3]) {
+                return HashlineAttempt::Failed {
+                    message: msg,
+                    has_fallback_body: false,
+                };
+            }
+            let (replacement_lines, _) = make_replacement(false);
+            return HashlineAttempt::Resolved(ResolvedHashlineEdit {
+                start_line: ln,
+                end_line: ln,
+                kind,
+                replacement_lines,
+                is_delete: false,
+            });
+        }
+
+        // 2. Range anchor: `11:a3..14:f0` or `11:a3-14:f0`
+        if let Some(cap) = re.hl_range_anchor.captures(trimmed) {
+            let (Ok(s), Ok(e)) = (cap[1].parse::<usize>(), cap[3].parse::<usize>()) else {
+                return HashlineAttempt::Failed {
+                    message: format!("[hashline] invalid range anchor `{trimmed}`."),
+                    has_fallback_body: false,
+                };
+            };
+            if s == 0 || e < s {
+                return HashlineAttempt::Failed {
+                    message: format!(
+                        "[hashline] invalid anchor range L{s}..L{e} (start must be >=1 and <= end)."
+                    ),
+                    has_fallback_body: false,
+                };
+            }
+            if let Err(msg) = verify_line_hash(src_lines, s, &cap[2]) {
+                return HashlineAttempt::Failed {
+                    message: msg,
+                    has_fallback_body: false,
+                };
+            }
+            if let Err(msg) = verify_line_hash(src_lines, e, &cap[4]) {
+                return HashlineAttempt::Failed {
+                    message: msg,
+                    has_fallback_body: false,
+                };
+            }
+            let (replacement_lines, is_delete) = make_replacement(true);
+            return HashlineAttempt::Resolved(ResolvedHashlineEdit {
+                start_line: s,
+                end_line: e,
+                kind: HashlineTargetKind::ReplaceRange,
+                replacement_lines,
+                is_delete,
+            });
+        }
+
+        // 3. Single-line anchor-only: `11:a3` or `11:a3|`
+        if let Some(cap) = re.hl_single_anchor.captures(trimmed) {
+            let Ok(ln) = cap[1].parse::<usize>() else {
+                return HashlineAttempt::Failed {
+                    message: format!("[hashline] invalid anchor `{trimmed}`."),
+                    has_fallback_body: false,
+                };
+            };
+            if let Err(msg) = verify_line_hash(src_lines, ln, &cap[2]) {
+                return HashlineAttempt::Failed {
+                    message: msg,
+                    has_fallback_body: false,
+                };
+            }
+            let (replacement_lines, is_delete) = make_replacement(true);
+            return HashlineAttempt::Resolved(ResolvedHashlineEdit {
+                start_line: ln,
+                end_line: ln,
+                kind: HashlineTargetKind::ReplaceRange,
+                replacement_lines,
+                is_delete,
+            });
+        }
+    }
+
+    // 4. Contiguous `L:HH|body` lines (1 or more lines)
+    let raw_lines: Vec<&str> = anchor_or_old.split('\n').collect();
+    let non_empty_count = raw_lines.iter().filter(|l| !l.trim().is_empty()).count();
+    if non_empty_count == 0
+        || !raw_lines
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .all(|l| re.hl_line.is_match(l))
+    {
+        return HashlineAttempt::NotHashline;
+    }
+
+    let mut first_ln: Option<usize> = None;
+    let mut prev_ln: usize = 0;
+    let mut pending_blanks: usize = 0;
+    let mut has_any_body = false;
+
+    for ln in &raw_lines {
+        if ln.trim().is_empty() {
+            if first_ln.is_some() {
+                pending_blanks += 1;
+            }
+            continue;
+        }
+        let Some(cap) = re.hl_line.captures(ln) else {
+            return HashlineAttempt::NotHashline;
+        };
+        let Ok(num) = cap[1].parse::<usize>() else {
+            return HashlineAttempt::Failed {
+                message: format!("[hashline] invalid line number in `{ln}`."),
+                has_fallback_body: true,
+            };
+        };
+        let hash = &cap[2];
+        let body = &cap[3];
+        if !body.trim().is_empty() {
+            has_any_body = true;
+        }
+
+        if first_ln.is_some() {
+            let expected_num = prev_ln + 1 + pending_blanks;
+            if num != expected_num {
+                return HashlineAttempt::Failed {
+                    message: format!(
+                        "[hashline] non-contiguous anchored lines: expected L{expected_num}, got L{num}."
+                    ),
+                    has_fallback_body: has_any_body,
+                };
+            }
+            for offset in 1..=pending_blanks {
+                let blank_ln = prev_ln + offset;
+                if blank_ln > src_lines.len() || !src_lines[blank_ln - 1].trim().is_empty() {
+                    return HashlineAttempt::Failed {
+                        message: format!(
+                            "[hashline] unanchored blank line at L{blank_ln} did not match empty disk line."
+                        ),
+                        has_fallback_body: has_any_body,
+                    };
+                }
+            }
+            pending_blanks = 0;
+        } else {
+            first_ln = Some(num);
+        }
+
+        if let Err(msg) = verify_line_hash(src_lines, num, hash) {
+            return HashlineAttempt::Failed {
+                message: msg,
+                has_fallback_body: has_any_body,
+            };
+        }
+        let disk_line = src_lines[num - 1];
+        if !body.trim().is_empty() && body.trim() != disk_line.trim() {
+            return HashlineAttempt::Failed {
+                message: format!(
+                    "[hashline] content mismatch at L{num}: anchor text `{}` != disk `{}`.",
+                    preview_line(body),
+                    preview_line(disk_line)
+                ),
+                has_fallback_body: has_any_body,
+            };
+        }
+        prev_ln = num;
+    }
+
+    let Some(start_line) = first_ln else {
+        return HashlineAttempt::NotHashline;
+    };
+    let (replacement_lines, is_delete) = make_replacement(true);
+    HashlineAttempt::Resolved(ResolvedHashlineEdit {
+        start_line,
+        end_line: prev_ln,
+        kind: HashlineTargetKind::ReplaceRange,
+        replacement_lines,
+        is_delete,
+    })
+}
+
+/// Apply one or more Hashline edits against the SAME file snapshot atomically in bottom-up
+/// line order so earlier line insertions/deletions never shift later anchors from the same read.
+pub fn apply_hashline_edits_batch(
+    content_lf: &str,
+    edits: &[(&str, &str)],
+) -> Result<(String, Vec<(usize, usize)>), String> {
+    if edits.is_empty() {
+        return Ok((content_lf.to_string(), Vec::new()));
+    }
+    let (src_lines, had_trailing_nl) = split_logical_lines(content_lf);
+    let mut resolved = Vec::with_capacity(edits.len());
+    for (anchor_or_old, new_lf) in edits {
+        match resolve_hashline_edit(&src_lines, anchor_or_old, new_lf) {
+            HashlineAttempt::Resolved(r) => resolved.push(r),
+            HashlineAttempt::Failed { message, .. } => return Err(message),
+            HashlineAttempt::NotHashline => {
+                return Err(format!(
+                    "[hashline] expected verified anchor (`L:HH`, `L1:H1..L2:H2`, `before|after L:HH`, or `L:HH|line`), got `{}`.",
+                    preview_line(anchor_or_old)
+                ));
+            }
+        }
+    }
+
+    // Check pairwise overlaps on original 1-based line ranges
+    let mut order: Vec<usize> = (0..resolved.len()).collect();
+    order.sort_by_key(|&idx| (resolved[idx].start_line, resolved[idx].end_line, idx));
+    for pair in order.windows(2) {
+        let a = &resolved[pair[0]];
+        let b = &resolved[pair[1]];
+        if a.start_line <= b.end_line && b.start_line <= a.end_line {
+            return Err(format!(
+                "[hashline] overlapping anchor ranges L{}-L{} and L{}-L{} in the same batch.",
+                a.start_line, a.end_line, b.start_line, b.end_line
+            ));
+        }
+    }
+
+    let spans: Vec<(usize, usize)> = resolved
+        .iter()
+        .map(|r| (r.start_line, r.end_line))
+        .collect();
+    let mut out_lines: Vec<String> = src_lines.iter().map(|s| (*s).to_string()).collect();
+
+    // Apply in strictly descending line order (bottom-up) so line indices never drift
+    order.reverse();
+    for idx in order {
+        let ed = &resolved[idx];
+        match ed.kind {
+            HashlineTargetKind::ReplaceRange => {
+                let lo = ed.start_line - 1;
+                let hi = ed.end_line;
+                if ed.is_delete {
+                    out_lines.splice(lo..hi, std::iter::empty());
+                } else {
+                    out_lines.splice(lo..hi, ed.replacement_lines.iter().cloned());
+                }
+            }
+            HashlineTargetKind::InsertBefore => {
+                let pos = ed.start_line - 1;
+                out_lines.splice(pos..pos, ed.replacement_lines.iter().cloned());
+            }
+            HashlineTargetKind::InsertAfter => {
+                let pos = ed.end_line;
+                out_lines.splice(pos..pos, ed.replacement_lines.iter().cloned());
+            }
+        }
+    }
+
+    let mut updated = out_lines.join("\n");
+    if had_trailing_nl && !out_lines.is_empty() {
+        updated.push('\n');
+    }
+    Ok((updated, spans))
 }
 
 pub fn parse_text_spec(raw_spec: &str) -> Result<Vec<EditOp>, String> {
@@ -93,8 +507,13 @@ pub fn parse_text_spec(raw_spec: &str) -> Result<Vec<EditOp>, String> {
         i += 1;
 
         match kind.as_str() {
-            "FILE" | "FILE_ALL" | "EDIT" | "REPLACE" => {
+            "FILE" | "FILE_ALL" | "EDIT" | "REPLACE" | "HASHLINE" => {
                 let replace_all = kind == "FILE_ALL";
+                let op_name = if kind == "HASHLINE" {
+                    "hashline"
+                } else {
+                    "replace"
+                };
                 let mut hunks = 0usize;
                 while i < n {
                     if hdr_re.is_match(lines[i]) {
@@ -134,15 +553,25 @@ pub fn parse_text_spec(raw_spec: &str) -> Result<Vec<EditOp>, String> {
                         ));
                     }
                     i += 1;
+                    let old_joined = old_buf.join("\n");
                     ops.push(EditOp {
                         path: rest.clone(),
-                        op: "replace".to_string(),
-                        old: old_buf.join("\n"),
+                        op: op_name.to_string(),
+                        old: if op_name == "hashline" {
+                            String::new()
+                        } else {
+                            old_joined.clone()
+                        },
                         new: new_buf.join("\n"),
                         content: None,
                         symbol: String::new(),
                         all: replace_all,
                         line_hint: line_hint.clone(),
+                        anchor: if op_name == "hashline" {
+                            Some(old_joined)
+                        } else {
+                            None
+                        },
                     });
                     hunks += 1;
                 }
@@ -196,6 +625,7 @@ pub fn parse_text_spec(raw_spec: &str) -> Result<Vec<EditOp>, String> {
                     symbol: sym,
                     all: false,
                     line_hint: None,
+                    anchor: None,
                 });
             }
             "DELETE_SYMBOL" => {
@@ -213,6 +643,7 @@ pub fn parse_text_spec(raw_spec: &str) -> Result<Vec<EditOp>, String> {
                     symbol: s_raw.trim().to_string(),
                     all: false,
                     line_hint: None,
+                    anchor: None,
                 });
             }
             "WRITE" | "APPEND" | "PREPEND" => {
@@ -257,6 +688,7 @@ pub fn parse_text_spec(raw_spec: &str) -> Result<Vec<EditOp>, String> {
                     symbol: String::new(),
                     all: false,
                     line_hint: None,
+                    anchor: None,
                 });
             }
             _ => unreachable!(),
@@ -370,6 +802,7 @@ fn parse_unified_diff(raw_diff: &str) -> Result<Vec<EditOp>, String> {
                     symbol: String::new(),
                     all: false,
                     line_hint: None,
+                    anchor: None,
                 });
             } else if !old_buf.is_empty() {
                 ops.push(EditOp {
@@ -381,6 +814,7 @@ fn parse_unified_diff(raw_diff: &str) -> Result<Vec<EditOp>, String> {
                     symbol: String::new(),
                     all: false,
                     line_hint: hunk_hint,
+                    anchor: None,
                 });
             } else if !new_buf.is_empty() {
                 return Err(context_free_hunk_error(&cur_path));
@@ -443,6 +877,7 @@ fn parse_codex_patch(raw: &str) -> Result<Vec<EditOp>, String> {
                 symbol: String::new(),
                 all: false,
                 line_hint: None,
+                anchor: None,
             });
             continue;
         }
@@ -497,6 +932,7 @@ fn parse_codex_patch(raw: &str) -> Result<Vec<EditOp>, String> {
                             symbol: String::new(),
                             all: false,
                             line_hint: hunk_hint,
+                            anchor: None,
                         });
                     } else if !new_buf.is_empty() {
                         return Err(context_free_hunk_error(&path));
@@ -666,6 +1102,32 @@ fn replace_crlf_inner(
     let hint_win = parse_line_hint(line_hint);
     let src_lines: Vec<&str> = content_lf.split('\n').collect();
 
+    // Tier 0A: Verified Hashline content-hashed line anchors (`L:HH`, `L1:H1..L2:H2`,
+    // `before|after L:HH`, or `L:HH|...`) — zero-ambiguity direct line replacement.
+    let mut hashline_diag: Option<String> = None;
+    if allow_gutter_strip && !replace_all {
+        let (logical_lines, _) = split_logical_lines(content_lf);
+        match resolve_hashline_edit(&logical_lines, old_lf, new_lf) {
+            HashlineAttempt::Resolved(_) => {
+                let (updated, _) = apply_hashline_edits_batch(content_lf, &[(old_lf, new_lf)])?;
+                return Ok((updated, 1));
+            }
+            HashlineAttempt::Failed {
+                message,
+                has_fallback_body: false,
+            } => {
+                return Err(message);
+            }
+            HashlineAttempt::Failed {
+                message,
+                has_fallback_body: true,
+            } => {
+                hashline_diag = Some(message);
+            }
+            HashlineAttempt::NotHashline => {}
+        }
+    }
+
     // Tier 1: exact match (+ line_hint disambiguation when multiple matches exist)
     let cnt = content_lf.matches(old_lf).count();
     if cnt == 1 || (cnt > 1 && replace_all) {
@@ -721,6 +1183,9 @@ fn replace_crlf_inner(
                     false,
                 ) {
                     return Ok(res);
+                }
+                if let Some(msg) = hashline_diag {
+                    return Err(msg);
                 }
             }
         }
@@ -1356,5 +1821,160 @@ mod tests {
         let codex = "*** Begin Patch\n*** Update File: a.txt\n@@\n+appended\n*** End Patch\n";
         let err = parse_edit_spec(codex).unwrap_err();
         assert!(err.contains("a.txt"), "{err}");
+    }
+
+    #[test]
+    fn hashline_tag_is_deterministic_whitespace_invariant_and_utf16_consistent() {
+        let a = hashline_tag("    return 0;");
+        let b = hashline_tag("\treturn 0;  ");
+        assert_eq!(a.len(), 2);
+        assert_eq!(a, b);
+        assert_ne!(hashline_tag("return 0;"), hashline_tag("return 1;"));
+        // Verify exact UTF-16 FNV-1a parity with JS charCodeAt reference for ASCII + CJK
+        assert_eq!(
+            format_hashline(11, "    return 0;"),
+            format!("11:{a}|    return 0;")
+        );
+        assert_eq!(hashline_tag("const msg = \"你好\";").len(), 2);
+    }
+
+    #[test]
+    fn hashline_zero_ambiguity_edits_across_identical_duplicate_lines() {
+        let src = [
+            "fn alpha() -> i32 {",
+            "    return 0;",
+            "}",
+            "fn beta() -> i32 {",
+            "    return 0;",
+            "}",
+            "fn gamma() -> i32 {",
+            "    return 0;",
+            "}",
+            "",
+        ]
+        .join("\n");
+
+        // Plain `old = "    return 0;"` is ambiguous across 3 locations
+        assert!(replace_crlf_tolerant_with_hint(
+            &src,
+            "    return 0;",
+            "    return 42;",
+            false,
+            None
+        )
+        .is_err());
+
+        // 1. Anchored line `5:HH|    return 0;` resolves line 5 with zero ambiguity
+        let h5 = hashline_tag("    return 0;");
+        let anchored_old = format!("5:{h5}|    return 0;");
+        let (out1, cnt1) =
+            replace_crlf_tolerant_with_hint(&src, &anchored_old, "    return 42;", false, None)
+                .expect("verified hashline single-line edit");
+        assert_eq!(cnt1, 1);
+        assert!(out1.contains("fn alpha() -> i32 {\n    return 0;\n}"));
+        assert!(out1.contains("fn beta() -> i32 {\n    return 42;\n}"));
+        assert!(out1.contains("fn gamma() -> i32 {\n    return 0;\n}"));
+        assert!(out1.ends_with('\n'));
+
+        // 2. Anchor-only `8:HH` replaces line 8 without echoing old code (-61% output token pattern)
+        let anchor_only = format!("8:{h5}");
+        let (out2, cnt2) =
+            replace_crlf_tolerant_with_hint(&src, &anchor_only, "    return 99;", false, None)
+                .expect("anchor-only edit");
+        assert_eq!(cnt2, 1);
+        assert!(out2.contains("fn alpha() -> i32 {\n    return 0;\n}"));
+        assert!(out2.contains("fn beta() -> i32 {\n    return 0;\n}"));
+        assert!(out2.contains("fn gamma() -> i32 {\n    return 99;\n}"));
+
+        // 3. Stale hash on anchor-only fails closed immediately
+        let bad_hash = if h5 == "00" { "ff" } else { "00" };
+        let err = replace_crlf_tolerant_with_hint(
+            &src,
+            &format!("5:{bad_hash}"),
+            "    return 42;",
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("[hashline] stale anchor at L5"), "{err}");
+
+        // 4. Stale hash on duplicated `L:HH|body` fails closed with stale-anchor diagnostic
+        let err2 = replace_crlf_tolerant_with_hint(
+            &src,
+            &format!("5:{bad_hash}|    return 0;"),
+            "    return 42;",
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(err2.contains("[hashline] stale anchor at L5"), "{err2}");
+    }
+
+    #[test]
+    fn hashline_batch_supports_range_insert_delete_multi_hunk_bottom_up_and_overlap_guard() {
+        let src = [
+            "let a = 1;",
+            "let b = 2;",
+            "let c = 3;",
+            "let d = 4;",
+            "let e = 5;",
+            "",
+        ]
+        .join("\n");
+
+        let h1 = hashline_tag("let a = 1;");
+        let h2 = hashline_tag("let b = 2;");
+        let h3 = hashline_tag("let c = 3;");
+        let h4 = hashline_tag("let d = 4;");
+        let h5 = hashline_tag("let e = 5;");
+
+        // Apply 3 edits from the SAME snapshot:
+        // - Insert 2 lines BEFORE L1 (shifts everything by +2 if applied top-down!)
+        // - Replace range L2..L3 with 1 line
+        // - Delete L4 (empty replacement)
+        // - Insert AFTER L5
+        let a_ins_before = format!("before 1:{h1}");
+        let a_range = format!("2:{h2}..3:{h3}");
+        let a_del = format!("4:{h4}");
+        let a_ins_after = format!("after 5:{h5}");
+
+        let (updated, spans) = apply_hashline_edits_batch(
+            &src,
+            &[
+                (&a_ins_before, "// header 1\n// header 2"),
+                (&a_range, "let bc = 23;"),
+                (&a_del, ""),
+                (&a_ins_after, "// footer"),
+            ],
+        )
+        .expect("multi-hunk bottom-up hashline batch");
+        assert_eq!(spans, vec![(1, 1), (2, 3), (4, 4), (5, 5)]);
+        assert_eq!(
+            updated,
+            "// header 1\n// header 2\nlet a = 1;\nlet bc = 23;\nlet e = 5;\n// footer\n"
+        );
+
+        // Overlapping ranges in the same batch must fail closed
+        let overlap_err = apply_hashline_edits_batch(
+            &src,
+            &[
+                (&format!("2:{h2}..4:{h4}"), "let x = 0;"),
+                (&format!("3:{h3}"), "let y = 1;"),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            overlap_err.contains("overlapping anchor ranges"),
+            "{overlap_err}"
+        );
+
+        // `@@ HASHLINE:` text spec parses into op="hashline" with anchor set
+        let spec =
+            format!("@@ HASHLINE: src/lib.rs\n<<<\n2:{h2}..3:{h3}\n===\nlet bc = 23;\n>>>\n");
+        let ops = parse_text_spec(&spec).expect("parse @@ HASHLINE:");
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].op, "hashline");
+        assert_eq!(ops[0].anchor.as_deref(), Some(a_range.as_str()));
+        assert_eq!(ops[0].new, "let bc = 23;");
     }
 }

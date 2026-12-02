@@ -50,7 +50,8 @@ fn mcp_tools_schema() -> Value {
                     "jwt": { "type": "boolean", "description": "Decode JWT header/claims & posture" },
                     "secrets": { "type": "boolean", "description": "Scan redacted hardcoded keys/tokens" },
                     "diff": { "type": "string", "description": "Older binary/archive/config path to diff" },
-                    "scrub": { "type": "boolean", "description": "Redact secrets & defang prompt injection" }
+                    "scrub": { "type": "boolean", "description": "Redact secrets & defang prompt injection" },
+                    "hashline": { "type": "boolean", "description": "Prefix lines with L:HH| content hashes" }
                 }
             }
         },
@@ -168,17 +169,18 @@ fn mcp_tools_schema() -> Value {
                     },
                     "edits": {
                         "type": "array",
-                        "description": "Substring/indent-resilient replacements [{path, old, new, line_hint?, all?}]",
+                        "description": "Substring/indent-resilient or L:HH| Hashline replacements [{path, old?, anchor?, new, line_hint?, all?}]",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "path": { "type": "string" },
                                 "old": { "type": "string" },
+                                "anchor": { "type": "string" },
                                 "new": { "type": "string" },
                                 "line_hint": { "type": "string", "description": "Optional line window (e.g. '40-70' or '52') to disambiguate duplicate blocks" },
                                 "all": { "type": "boolean", "description": "Replace all matching occurrences in the file" }
                             },
-                            "required": ["path", "old", "new"]
+                            "required": ["path", "new"]
                         }
                     },
                     "appends": {
@@ -1301,6 +1303,13 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                 cli.push("--outline".to_string());
             }
             if args
+                .get("hashline")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                cli.push("--hashline".to_string());
+            }
+            if args
                 .get("surface")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
@@ -1876,11 +1885,19 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
             }
             if let Some(edits) = args.get("edits").and_then(Value::as_array) {
                 for e in edits {
-                    if let (Some(p), Some(o), Some(n)) = (
-                        e.get("path").and_then(Value::as_str),
-                        e.get("old").and_then(Value::as_str),
-                        e.get("new").and_then(Value::as_str),
-                    ) {
+                    let Some(p) = e.get("path").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(n) = e.get("new").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if let Some(a) = e
+                        .get("anchor")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        ops.push(json!({ "op": "hashline", "path": p, "anchor": a, "new": n }));
+                    } else if let Some(o) = e.get("old").and_then(Value::as_str) {
                         let mut op = json!({ "op": "replace", "path": p, "old": o, "new": n });
                         if let Some(lh) = e.get("line_hint").and_then(Value::as_str) {
                             if !lh.trim().is_empty() {
@@ -1979,6 +1996,13 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                 cwd.to_string(),
                 "--stdin".to_string(),
             ];
+            if args
+                .get("hashline")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                cli.push("--hashline".to_string());
+            }
             if run_tests {
                 cli.push("--test".to_string());
             }

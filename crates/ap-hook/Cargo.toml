@@ -1,0 +1,13 @@
+[package]
+name = "ap-hook"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Generic Engine-vs-Policy loader and validator (schema_version: 1) for policy-driven agent lifecycle hooks."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

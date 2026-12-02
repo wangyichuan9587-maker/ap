@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "paths": {
+    "agent_os_home": "~/.local/share/agent-os",
+    "state_dir": "~/.local/share/agent-os/state",
+    "hooks_state_dir": "~/.local/share/agent-os/state/hooks",
+    "inbox_dir": "~/.local/share/agent-os/state/inbox",
+    "telemetry_path": "~/.local/share/agent-os/state/hook_telemetry.jsonl",
+    "pi_telemetry_path": "~/.local/share/agent-os/state/pi_clean_telemetry.jsonl",
+    "handoff_path": "~/.local/share/agent-os/state/handoff.json",
+    "recall_db": "~/.local/share/agent-os/state/recall.db",
+    "workflows_dir": "~/.local/share/agent-os/workflows",
+    "repos_root": "~/repos",
+    "scratch_dir": "~/agent-scratch",
+    "ap_bin": "ap"
+  },
+  "workspaces": [
+    {
+      "id": "control-plane",
+      "label": "Agent-OS Control Plane",
+      "root": "~/workspaces/agent-os",
+      "role": "control-plane",
+      "project_name": "control-plane",
+      "project_id": "00000000-0000-0000-0000-000000000001",
+      "default_model": "pro",
+      "pool": "pool-a",
+      "strict_public": false,
+      "autonomous": true
+    },
+    {
+      "id": "flagship-oss",
+      "label": "Public Rust Flagship",
+      "root": "~/workspaces/ap",
+      "role": "public-oss",
+      "project_name": "ap-rust",
+      "project_id": "00000000-0000-0000-0000-000000000002",
+      "default_model": "pro",
+      "pool": "pool-b",
+      "strict_public": true,
+      "autonomous": true
+    }
+  ],
+  "isolation": {
+    "denied_path_patterns": [
+      "/mnt/restricted-zone/",
+      "~/restricted-client/"
+    ],
+    "denied_content_indicators": [
+      "CONFIDENTIAL_EXAMPLE_MARKER"
+    ],
+    "exempt_meta_paths": [
+      ".agents/",
+      ".baton/"
+    ],
+    "protected_remote_zones": [
+      "restricted-zone"
+    ],
+    "excluded_workspaces": [
+      "restricted-client"
+    ]
+  },
+  "hooks": {
+    "exact_reread_deny_threshold": 2,
+    "multi_span_deny_threshold": 4,
+    "output_txt_span_cap": 3,
+    "consecutive_err_hint_threshold": 2,
+    "state_gc_max_age_secs": 604800,
+    "block_git_no_verify": true,
+    "telemetry_rotate_mb": 10,
+    "extra_sieve_prefixes": [
+      "mvn test",
+      "gradle test"
+    ]
+  },
+  "cdp_profiles": [
+    {
+      "name": "research-browser",
+      "port": 9333,
+      "user_data_dir": "~/.cache/agent-os/cdp/research",
+      "default_urls": [
+        "https://github.com"
+      ]
+    }
+  ],
+  "conversations": {
+    "default_page_size": 10,
+    "default_tags": [
+      "automation"
+    ],
+    "timeout_secs": 15
+  },
+  "workflows": {
+    "stale_repo_days": 30,
+    "scratch_ttl_days": 7,
+    "max_repos": 32,
+    "zero_transcript_bleed": true
+  },
+  "pi": {
+    "opt_in_zone_env": "PI_ZONE",
+    "opt_in_zone_value": "clean",
+    "serial_read_threshold": 3,
+    "nudge_cooldown_turns": 6,
+    "telemetry_max_bytes": 5242880
+  },
+  "regression": {
+    "monitored_workspaces": [
+      "control-plane",
+      "flagship-oss"
+    ],
+    "public_repos": [
+      "flagship-oss"
+    ],
+    "budgets": {
+      "handoff_max_chars": 1750,
+      "inbox_max_chars": 1750,
+      "agents_md_max_bytes": 3500
+    }
+  }
+}

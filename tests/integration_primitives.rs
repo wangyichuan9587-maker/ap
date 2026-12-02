@@ -85,10 +85,17 @@ fn test_crate_physical_isolation_and_frontmatter_budget() {
         "sieve", "baton", "recall", "guard", "atlas", "probe", "splice",
     ];
 
+    let standalone_extras = ["winjob", "hook"];
+    let all_crates: Vec<&str> = prims
+        .iter()
+        .chain(standalone_extras.iter())
+        .copied()
+        .collect();
+
     for name in prims {
         let cargo_toml =
             fs::read_to_string(crates_dir.join(format!("ap-{name}")).join("Cargo.toml")).unwrap();
-        for other in prims {
+        for &other in &all_crates {
             if other != name {
                 assert!(
                     !cargo_toml.contains(&format!("ap-{other}")),
@@ -107,6 +114,19 @@ fn test_crate_physical_isolation_and_frontmatter_budget() {
             fm_tokens < 85,
             "SKILL.md frontmatter for {name} is {fm_tokens} tokens (exceeds <85 constitutional budget)"
         );
+    }
+
+    for extra in standalone_extras {
+        let cargo_toml =
+            fs::read_to_string(crates_dir.join(format!("ap-{extra}")).join("Cargo.toml")).unwrap();
+        for &other in &all_crates {
+            if other != extra {
+                assert!(
+                    !cargo_toml.contains(&format!("ap-{other}")),
+                    "ap-{extra}/Cargo.toml must NOT depend on sibling crate ap-{other}"
+                );
+            }
+        }
     }
 }
 
@@ -16315,4 +16335,189 @@ fn test_cycle8_binary_strings_context_dir_diff_deep_surface_semicolon_and_audit(
         mt_str.contains("assets/zz-ap-accelerator.ts") && !mt_str.contains("src/install.rs"),
         "maintainer_targets must point to assets/zz-ap-accelerator.ts: {aud_s}"
     );
+}
+
+#[test]
+fn test_v291_hashline_read_splice_mcp_and_upstream_primitives() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let demo = root.join("calc.rs");
+    let src = [
+        "pub fn alpha() -> i32 {",
+        "    return 0;",
+        "}",
+        "pub fn beta() -> i32 {",
+        "    return 0;",
+        "}",
+        "pub fn gamma() -> i32 {",
+        "    return 0;",
+        "}",
+        "",
+    ]
+    .join("\n");
+    fs::write(&demo, &src).unwrap();
+
+    let h_ret = ap_splice::hashline_tag("    return 0;");
+    let h_alpha = ap_splice::hashline_tag("pub fn alpha() -> i32 {");
+    let h_gamma_end = ap_splice::hashline_tag("}");
+    let expected_l5 = format!("5:{h_ret}|    return 0;");
+
+    // 1. `ap read --hashline` (full, --lines, --symbol, --query) emits deterministic L:HH| anchors
+    let rd_full = run_ap(root, &["read", "calc.rs", "--hashline"], None, &[]);
+    assert!(rd_full.status.success());
+    let rd_full_s = String::from_utf8_lossy(&rd_full.stdout);
+    assert!(rd_full_s.contains(&expected_l5), "{rd_full_s}");
+    assert!(
+        rd_full_s.contains(&format!("1:{h_alpha}|pub fn alpha() -> i32 {{")),
+        "{rd_full_s}"
+    );
+
+    let rd_sym = run_ap(
+        root,
+        &["read", "calc.rs", "--symbol", "beta", "--hashline"],
+        None,
+        &[],
+    );
+    assert!(rd_sym.status.success());
+    let rd_sym_s = String::from_utf8_lossy(&rd_sym.stdout);
+    assert!(rd_sym_s.contains(&expected_l5), "{rd_sym_s}");
+
+    // 2. `ap splice view --hashline` matches `ap read --hashline` bit-for-bit
+    let sv = run_ap(
+        root,
+        &["splice", "view", "calc.rs", "--hashline"],
+        None,
+        &[],
+    );
+    assert!(sv.status.success());
+    let sv_s = String::from_utf8_lossy(&sv.stdout);
+    assert!(sv_s.contains(&expected_l5), "{sv_s}");
+
+    // 3. `ap splice apply --stdin --hashline` with multi-hunk same-file edits (insert + duplicate line disambiguation + anchor-only)
+    let spec = [
+        "@@ HASHLINE: calc.rs".to_string(),
+        "<<<".to_string(),
+        format!("before 1:{h_alpha}"),
+        "===".to_string(),
+        "// auto-generated header".to_string(),
+        ">>>".to_string(),
+        "<<<".to_string(),
+        format!("5:{h_ret}"),
+        "===".to_string(),
+        "    return 42;".to_string(),
+        ">>>".to_string(),
+        "<<<".to_string(),
+        format!("8:{h_ret}|    return 0;"),
+        "===".to_string(),
+        "    return 99;".to_string(),
+        ">>>".to_string(),
+        "<<<".to_string(),
+        format!("after 9:{h_gamma_end}"),
+        "===".to_string(),
+        "pub fn delta() -> i32 { 7 }".to_string(),
+        ">>>".to_string(),
+        String::new(),
+    ]
+    .join("\n");
+    let ap_ok = run_ap(
+        root,
+        &["splice", "apply", "--stdin", "--hashline", "--json"],
+        Some(&spec),
+        &[],
+    );
+    assert!(
+        ap_ok.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&ap_ok.stdout),
+        String::from_utf8_lossy(&ap_ok.stderr)
+    );
+    let after = fs::read_to_string(&demo).unwrap();
+    assert!(
+        after.starts_with("// auto-generated header\npub fn alpha() -> i32 {\n    return 0;\n}")
+    );
+    assert!(after.contains("pub fn beta() -> i32 {\n    return 42;\n}"));
+    assert!(after.contains("pub fn gamma() -> i32 {\n    return 99;\n}"));
+    assert!(after.contains("pub fn delta() -> i32 { 7 }"));
+
+    // 4. Stale hash must fail closed and leave file untouched
+    let stale_spec = format!("@@ HASHLINE: calc.rs\n<<<\n5:{h_ret}\n===\n    return 123;\n>>>\n");
+    let ap_stale = run_ap(
+        root,
+        &["splice", "apply", "--stdin", "--hashline", "--json"],
+        Some(&stale_spec),
+        &[],
+    );
+    assert!(!ap_stale.status.success());
+    let stale_out = String::from_utf8_lossy(&ap_stale.stdout);
+    assert!(stale_out.contains("[hashline] stale anchor"), "{stale_out}");
+    assert_eq!(fs::read_to_string(&demo).unwrap(), after);
+
+    // 5. Strict `--hashline` rejects unanchored `@@ FILE:` edits fail-closed
+    let unanchored = "@@ FILE: calc.rs\n<<<\n    return 42;\n===\n    return 55;\n>>>\n";
+    let ap_unanch = run_ap(
+        root,
+        &["splice", "apply", "--stdin", "--hashline", "--json"],
+        Some(unanchored),
+        &[],
+    );
+    assert!(!ap_unanch.status.success());
+    assert_eq!(fs::read_to_string(&demo).unwrap(), after);
+
+    // 6. MCP `ap_read(hashline=true)` + `ap_edit(edits=[{path, anchor, new}])` + exact 37-tool / <36KB gate
+    let h_beta_42 = ap_splice::hashline_tag("    return 42;");
+    // Line 6 is now `    return 42;` because line 1 has `// auto-generated header`
+    let mcp_req = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string(),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"ap_read","arguments":{"target": demo.to_string_lossy(), "hashline": true}}
+        })
+        .to_string(),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{
+                "name":"ap_edit",
+                "arguments":{
+                    "cwd": root.to_string_lossy(),
+                    "hashline": true,
+                    "edits": [{"path": "calc.rs", "anchor": format!("6:{h_beta_42}"), "new": "    return 777;"}]
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = run_ap(root, &["mcp"], Some(&mcp_req), &[]);
+    assert!(mcp_out.status.success());
+    let mlines: Vec<Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(mlines.len(), 3);
+    let tools = mlines[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 37);
+    assert!(mlines[0]["result"]["tools"].to_string().len() < 36_000);
+    let read_txt = mlines[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        read_txt.contains(&format!("6:{h_beta_42}|    return 42;")),
+        "{read_txt}"
+    );
+    assert_ne!(
+        mlines[2]["result"]["isError"],
+        Value::Bool(true),
+        "{:?}",
+        mlines[2]
+    );
+    assert!(fs::read_to_string(&demo).unwrap().contains("return 777;"));
+
+    // 7. Canonical `examples/policy.example.json` exists and is valid schema_version=1 JSON
+    let pol_path = repo_root().join("examples").join("policy.example.json");
+    assert!(
+        pol_path.is_file(),
+        "examples/policy.example.json must exist"
+    );
+    let pol_v: Value = serde_json::from_str(&fs::read_to_string(&pol_path).unwrap()).unwrap();
+    assert_eq!(pol_v["schema_version"], 1);
 }

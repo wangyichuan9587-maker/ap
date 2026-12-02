@@ -158,6 +158,9 @@ struct ReadCli {
     /// Scrub leaked secrets and defang indirect prompt-injection signals before output
     #[arg(long)]
     scrub: bool,
+    /// Prefix emitted text lines with deterministic 2-hex content-hashed anchors (`11:a3|...`) for zero-ambiguity `ap splice` edits
+    #[arg(long)]
+    hashline: bool,
     /// Emit structured JSON output
     #[arg(long)]
     json: bool,
@@ -1178,9 +1181,29 @@ fn find_cpp_symbol_span(source: &str, symbol: &str) -> Option<CppSymSpan> {
         })
 }
 
+fn cap_line_width(s: &str, width: usize) -> std::borrow::Cow<'_, str> {
+    if width == 0 || s.chars().count() <= width {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        let cut: String = s.chars().take(width).collect();
+        std::borrow::Cow::Owned(format!("{cut}…"))
+    }
+}
+
+fn format_read_line(ln_1idx: usize, raw_line: &str, width: usize, hashline: bool) -> String {
+    if hashline {
+        let tag = ap_splice::hashline_tag(raw_line);
+        format!("{ln_1idx}:{tag}|{}", cap_line_width(raw_line, width))
+    } else {
+        format!("{ln_1idx:5}: {}", cap_line_width(raw_line, width))
+    }
+}
+
 fn extract_md_section(
     all_lines: &[&str],
     query: &str,
+    width: usize,
+    hashline: bool,
 ) -> Result<(usize, usize, String), Vec<String>> {
     let q_low = query.trim().to_ascii_lowercase();
     let mut headings: Vec<(usize, usize, String)> = Vec::new();
@@ -1217,7 +1240,7 @@ fn extract_md_section(
         .map(|(i, _, _)| *i)
         .unwrap_or(all_lines.len());
     let slice = (*start_0..end_0)
-        .map(|k| format!("{:5}: {}", k + 1, all_lines[k]))
+        .map(|k| format_read_line(k + 1, all_lines[k], width, hashline))
         .collect::<Vec<_>>()
         .join("\n");
     Ok((*start_0 + 1, end_0.max(*start_0 + 1), slice))
@@ -2475,15 +2498,6 @@ fn read_single_target(
         idx
     };
 
-    fn cap_line_width(s: &str, width: usize) -> std::borrow::Cow<'_, str> {
-        if width == 0 || s.chars().count() <= width {
-            std::borrow::Cow::Borrowed(s)
-        } else {
-            let cut: String = s.chars().take(width).collect();
-            std::borrow::Cow::Owned(format!("{cut}…"))
-        }
-    }
-
     let mut rendered = if cli.outline {
         if format_tag == "binary" {
             converted.clone()
@@ -2548,7 +2562,7 @@ fn read_single_target(
             )
         }
     } else if let Some(ref sec_q) = cli.section {
-        match extract_md_section(&all_lines, sec_q) {
+        match extract_md_section(&all_lines, sec_q, cli.width, cli.hashline) {
             Ok((s, e, slice)) => format!(
                 "# READ `{label}` [section='{sec_q}' | L{s}-L{e} of {total_lines} | {format_tag}]\n{slice}"
             ),
@@ -2624,7 +2638,7 @@ fn read_single_target(
                     .filter_map(|ln| {
                         ln.checked_sub(1)
                             .and_then(|idx| all_lines.get(idx))
-                            .map(|line| format!("{ln:5}: {line}"))
+                            .map(|line| format_read_line(ln, line, cli.width, cli.hashline))
                     })
                     .collect::<Vec<_>>()
                     .join("\n")
@@ -2708,7 +2722,7 @@ fn read_single_target(
                         .filter_map(|ln| {
                             ln.checked_sub(1)
                                 .and_then(|idx| all_lines.get(idx))
-                                .map(|line| format!("{ln:5}: {}", cap_line_width(line, cli.width)))
+                                .map(|line| format_read_line(ln, line, cli.width, cli.hashline))
                         })
                         .collect::<Vec<_>>()
                         .join("\n")
@@ -2736,7 +2750,7 @@ fn read_single_target(
                         .filter_map(|ln| {
                             ln.checked_sub(1)
                                 .and_then(|idx| all_lines.get(idx))
-                                .map(|line| format!("{ln:5}: {}", cap_line_width(line, cli.width)))
+                                .map(|line| format_read_line(ln, line, cli.width, cli.hashline))
                         })
                         .collect::<Vec<_>>()
                         .join("\n")
@@ -2762,7 +2776,7 @@ fn read_single_target(
                 .filter_map(|ln| {
                     ln.checked_sub(1)
                         .and_then(|idx| all_lines.get(idx))
-                        .map(|line| format!("{ln:5}: {}", cap_line_width(line, cli.width)))
+                        .map(|line| format_read_line(ln, line, cli.width, cli.hashline))
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -2827,7 +2841,11 @@ fn read_single_target(
                     let ctx = (s..=e)
                         .filter_map(|k| {
                             all_lines.get(k).map(|line| {
-                                format!("  {}: {}", k + 1, cap_line_width(line, cli.width))
+                                if cli.hashline {
+                                    format!("  {}", format_read_line(k + 1, line, cli.width, true))
+                                } else {
+                                    format!("  {}: {}", k + 1, cap_line_width(line, cli.width))
+                                }
                             })
                         })
                         .collect::<Vec<_>>()
@@ -2925,7 +2943,7 @@ fn read_single_target(
             .filter_map(|ln| {
                 ln.checked_sub(1)
                     .and_then(|idx| all_lines.get(idx))
-                    .map(|line| format!("{ln:5}: {}", cap_line_width(line, cli.width)))
+                    .map(|line| format_read_line(ln, line, cli.width, cli.hashline))
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -2946,6 +2964,14 @@ fn read_single_target(
             "# READ `{label}` [paged: {}B -> preview of L1-L{head_n} / {total_lines} total lines | {format_tag}]\n{outline}{head_s}\n\n{tip}",
             raw_len
         )
+    } else if cli.hashline {
+        let tagged = all_lines
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| format_read_line(idx + 1, l, cli.width, true))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("# READ `{label}` [{total_lines} lines | {format_tag} | hashline]\n{tagged}")
     } else if cli.width > 0 {
         let capped = all_lines
             .iter()

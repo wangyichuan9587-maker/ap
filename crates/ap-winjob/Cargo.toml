@@ -1,0 +1,11 @@
+[package]
+name = "ap-winjob"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-race, zero-dependency Win32 Job Object process-tree runner with kernel RAM/CPU caps and ephemeral child environment sanitization."
+
+[dependencies]

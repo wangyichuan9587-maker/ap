@@ -6,11 +6,16 @@ pub mod patch;
 pub mod rename;
 pub mod rewrite;
 
+pub use patch::{format_hashline, hashline_tag};
+
 use ast::{find_symbol_span, scan_symbols, verify_syntax};
 use base64::Engine;
 use check::{collect_check_payload, CheckPayload};
 use clap::{Parser, Subcommand};
-use patch::{dedent_and_reindent, parse_edit_spec, replace_crlf_tolerant_with_hint};
+use patch::{
+    apply_hashline_edits_batch, dedent_and_reindent, parse_edit_spec,
+    replace_crlf_tolerant_with_hint, resolve_hashline_edit, HashlineAttempt,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -183,6 +188,9 @@ enum SubCmd {
         heading: String,
         #[arg(long, default_value = "")]
         lines: String,
+        /// Emit content-hashed line anchors (`11:a3|...`) for zero-ambiguity edits
+        #[arg(long)]
+        hashline: bool,
         #[arg(long)]
         json: bool,
     },
@@ -198,6 +206,9 @@ enum SubCmd {
         spec: Option<PathBuf>,
         #[arg(long)]
         unlink_spec: bool,
+        /// Require verified content-hashed `L:HH` line anchors on replace edits (fail-closed on stale hashes)
+        #[arg(long)]
+        hashline: bool,
         #[arg(long)]
         test: bool,
         #[arg(long, default_value = "")]
@@ -304,13 +315,20 @@ fn parse_line_range(spec: &str, total_lines: usize) -> Option<(usize, usize)> {
     Some((s, e))
 }
 
-fn format_numbered(lines: &[&str], s_1idx: usize, e_1idx: usize) -> String {
+fn format_lines(lines: &[&str], s_1idx: usize, e_1idx: usize, hashline: bool) -> String {
     if lines.is_empty() || s_1idx > lines.len() {
         return String::new();
     }
     let end = e_1idx.min(lines.len());
     (s_1idx..=end)
-        .map(|ln_no| format!("{ln_no:4}: {}", lines[ln_no - 1]))
+        .map(|ln_no| {
+            let text = lines[ln_no - 1];
+            if hashline {
+                format_hashline(ln_no, text)
+            } else {
+                format!("{ln_no:4}: {text}")
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -383,6 +401,16 @@ pub fn view_single_file(
     heading: &str,
     line_range: &str,
 ) -> Result<ViewFileResult, String> {
+    view_single_file_ex(target, symbols, heading, line_range, false)
+}
+
+pub fn view_single_file_ex(
+    target: &Path,
+    symbols: &[String],
+    heading: &str,
+    line_range: &str,
+    hashline: bool,
+) -> Result<ViewFileResult, String> {
     if !target.exists() {
         return Err(format!(
             "[splice view] file not found: {}",
@@ -412,7 +440,7 @@ pub fn view_single_file(
             selector: format!("L{s_ln}-L{e_ln}"),
             start_line: s_ln,
             end_line: e_ln,
-            numbered_source: format_numbered(&lines, s_ln, e_ln),
+            numbered_source: format_lines(&lines, s_ln, e_ln, hashline),
         });
     } else if !heading.is_empty() {
         let Some((s_ln, e_ln)) = find_md_section_span(&lines, heading) else {
@@ -425,7 +453,7 @@ pub fn view_single_file(
             selector: heading.to_string(),
             start_line: s_ln,
             end_line: e_ln,
-            numbered_source: format_numbered(&lines, s_ln, e_ln),
+            numbered_source: format_lines(&lines, s_ln, e_ln, hashline),
         });
     } else if !symbols.is_empty() {
         for sym in symbols {
@@ -439,10 +467,12 @@ pub fn view_single_file(
                 selector: sym.clone(),
                 start_line: sp.start_line,
                 end_line: sp.end_line,
-                numbered_source: format_numbered(&lines, sp.start_line, sp.end_line),
+                numbered_source: format_lines(&lines, sp.start_line, sp.end_line, hashline),
             });
         }
-    } else if ast::language_for_ext(&ext).is_some() && (ext == "py" || lines.len() > 140) {
+    } else if ast::language_for_ext(&ext).is_some()
+        && ((ext == "py" && !hashline) || lines.len() > 140)
+    {
         let items = scan_symbols(&raw, &ext);
         let outline = items
             .iter()
@@ -472,7 +502,7 @@ pub fn view_single_file(
             selector: sel.to_string(),
             start_line: 1,
             end_line: cap,
-            numbered_source: format_numbered(&lines, 1, cap),
+            numbered_source: format_lines(&lines, 1, cap, hashline),
         });
     }
 
@@ -561,7 +591,7 @@ fn emit_check_human(payload: &CheckPayload) {
 }
 
 pub fn apply_spec_silent(cwd: &Path, raw_spec: &str) -> i32 {
-    apply_spec_inner(cwd, raw_spec, false, "", false, false, false)
+    apply_spec_inner(cwd, raw_spec, false, "", false, false, false, false)
 }
 
 pub fn apply_spec_str(
@@ -572,6 +602,26 @@ pub fn apply_spec_str(
     rollback_on_test_fail: bool,
     as_json: bool,
 ) -> i32 {
+    apply_spec_str_ex(
+        cwd,
+        raw_spec,
+        run_tests,
+        test_cmd_override,
+        rollback_on_test_fail,
+        as_json,
+        false,
+    )
+}
+
+pub fn apply_spec_str_ex(
+    cwd: &Path,
+    raw_spec: &str,
+    run_tests: bool,
+    test_cmd_override: &str,
+    rollback_on_test_fail: bool,
+    as_json: bool,
+    strict_hashline: bool,
+) -> i32 {
     apply_spec_inner(
         cwd,
         raw_spec,
@@ -580,6 +630,7 @@ pub fn apply_spec_str(
         rollback_on_test_fail,
         as_json,
         true,
+        strict_hashline,
     )
 }
 
@@ -645,6 +696,7 @@ fn tx_path_key(p: &Path) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_spec_inner(
     cwd: &Path,
     raw_spec: &str,
@@ -653,6 +705,7 @@ fn apply_spec_inner(
     rollback_on_test_fail: bool,
     as_json: bool,
     emit_stdout: bool,
+    strict_hashline: bool,
 ) -> i32 {
     let t0 = Instant::now();
     let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
@@ -696,10 +749,12 @@ fn apply_spec_inner(
     let mut applied_summary: Vec<serde_json::Value> = Vec::new();
 
     let tx_res: Result<(), String> = (|| {
-        for (idx, item) in ops.iter().enumerate() {
+        let mut idx = 0usize;
+        while idx < ops.len() {
+            let item = &ops[idx];
             let resolved = resolve_tx_path(&cwd_canon, &item.path);
             let pkey = tx_path_key(&resolved);
-            let p = key_to_path.entry(pkey).or_insert(resolved).clone();
+            let p = key_to_path.entry(pkey.clone()).or_insert(resolved).clone();
             if !backups.contains_key(&p) {
                 if p.exists() {
                     let raw_b = fs::read(&p).map_err(|e| e.to_string())?;
@@ -718,10 +773,112 @@ fn apply_spec_inner(
 
             let (cur_lf, nl_sep) = working_text.get(&p).cloned().unwrap();
             let op_kind = if item.op.is_empty() {
-                "replace"
+                if item.anchor.is_some() {
+                    "hashline"
+                } else {
+                    "replace"
+                }
             } else {
                 item.op.as_str()
             };
+
+            let is_explicit_hl = op_kind == "hashline"
+                || item.anchor.is_some()
+                || (strict_hashline && op_kind == "replace");
+            let snapshot_lines: Vec<&str> = if is_explicit_hl || (op_kind == "replace" && !item.all)
+            {
+                let body = cur_lf.strip_suffix('\n').unwrap_or(&cur_lf);
+                if body.is_empty() && !cur_lf.ends_with('\n') {
+                    Vec::new()
+                } else if body.is_empty() {
+                    vec![""]
+                } else {
+                    body.split('\n').collect()
+                }
+            } else {
+                Vec::new()
+            };
+            let is_opportunistic_hl = !is_explicit_hl
+                && op_kind == "replace"
+                && !item.all
+                && matches!(
+                    resolve_hashline_edit(
+                        &snapshot_lines,
+                        &item
+                            .old
+                            .trim_start_matches('\u{FEFF}')
+                            .replace("\r\n", "\n"),
+                        &item
+                            .new
+                            .trim_start_matches('\u{FEFF}')
+                            .replace("\r\n", "\n"),
+                    ),
+                    HashlineAttempt::Resolved(_)
+                );
+
+            if is_explicit_hl || is_opportunistic_hl {
+                let mut batch: Vec<(usize, String, String, String)> = Vec::new();
+                let mut j = idx;
+                while j < ops.len() {
+                    let cand = &ops[j];
+                    let cand_key = tx_path_key(&resolve_tx_path(&cwd_canon, &cand.path));
+                    if cand_key != pkey {
+                        break;
+                    }
+                    let cand_op = if cand.op.is_empty() {
+                        if cand.anchor.is_some() {
+                            "hashline"
+                        } else {
+                            "replace"
+                        }
+                    } else {
+                        cand.op.as_str()
+                    };
+                    let cand_explicit = cand_op == "hashline"
+                        || cand.anchor.is_some()
+                        || (strict_hashline && cand_op == "replace");
+                    let cand_anchor = cand
+                        .anchor
+                        .as_deref()
+                        .unwrap_or(&cand.old)
+                        .trim_start_matches('\u{FEFF}')
+                        .replace("\r\n", "\n");
+                    let cand_new = cand
+                        .new
+                        .trim_start_matches('\u{FEFF}')
+                        .replace("\r\n", "\n");
+                    let cand_ok = cand_explicit
+                        || (cand_op == "replace"
+                            && !cand.all
+                            && matches!(
+                                resolve_hashline_edit(&snapshot_lines, &cand_anchor, &cand_new),
+                                HashlineAttempt::Resolved(_)
+                            ));
+                    if !cand_ok {
+                        break;
+                    }
+                    batch.push((j, cand.path.clone(), cand_anchor, cand_new));
+                    j += 1;
+                }
+                let pairs: Vec<(&str, &str)> = batch
+                    .iter()
+                    .map(|(_, _, a, n)| (a.as_str(), n.as_str()))
+                    .collect();
+                let (updated, spans) = apply_hashline_edits_batch(&cur_lf, &pairs)
+                    .map_err(|e| format!("`{}`: {e}", item.path))?;
+                working_text.insert(p.clone(), (updated, nl_sep));
+                for ((op_i, path_s, _, _), (s_ln, e_ln)) in batch.into_iter().zip(spans) {
+                    applied_summary.push(json!({
+                        "index": op_i,
+                        "path": path_s,
+                        "op": "hashline",
+                        "lines": format!("L{s_ln}-L{e_ln}"),
+                        "matches": 1
+                    }));
+                }
+                idx = j;
+                continue;
+            }
             match op_kind {
                 "write" => {
                     let body = item
@@ -932,6 +1089,7 @@ fn apply_spec_inner(
                 }
                 other => return Err(format!("Unsupported op `{other}` at index {idx}")),
             }
+            idx += 1;
         }
 
         for p in &touched_paths {
@@ -1286,11 +1444,12 @@ pub fn run_cli(args: &[String]) -> i32 {
             symbols,
             heading,
             lines,
+            hashline,
             json: as_json,
         } => {
             let mut results = Vec::new();
             for p in &paths {
-                match view_single_file(p, &symbols, &heading, &lines) {
+                match view_single_file_ex(p, &symbols, &heading, &lines, hashline) {
                     Ok(r) => results.push(r),
                     Err(e) => {
                         emit_err(as_json, &e);
@@ -1337,6 +1496,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             b64,
             spec,
             unlink_spec,
+            hashline,
             test,
             test_cmd,
             rollback_on_test_fail,
@@ -1385,13 +1545,14 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return 2;
             };
 
-            let rc = apply_spec_str(
+            let rc = apply_spec_str_ex(
                 &cwd,
                 &raw_spec,
                 test,
                 &test_cmd,
                 rollback_on_test_fail,
                 as_json,
+                hashline,
             );
             if rc == 0 {
                 if let Some(sf) = spec_file_to_unlink {
