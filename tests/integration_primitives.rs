@@ -16521,3 +16521,169 @@ fn test_v291_hashline_read_splice_mcp_and_upstream_primitives() {
     let pol_v: Value = serde_json::from_str(&fs::read_to_string(&pol_path).unwrap()).unwrap();
     assert_eq!(pol_v["schema_version"], 1);
 }
+
+#[test]
+fn test_v292_audit_cache_recall_human_pin_and_worktree_shared_state() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // 1. `ap audit --home <tmp> --json` memoized cursor cache (cold -> warm -> --no-cache)
+    let fake_home = root.join("home_v292");
+    let pi_dir = fake_home.join(".pi").join("agent").join("sessions");
+    fs::create_dir_all(&pi_dir).unwrap();
+    fs::write(
+        pi_dir.join("s1.jsonl"),
+        "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"model\":\"deepseek-chat\",\"content\":[{\"type\":\"toolCall\",\"name\":\"bash\",\"arguments\":{\"command\":\"python -c 'print(1)'\"}}]}}\n",
+    )
+    .unwrap();
+    let aud_cold = run_ap(
+        root,
+        &["audit", "--home", fake_home.to_str().unwrap(), "--json"],
+        None,
+        &[],
+    );
+    assert!(aud_cold.status.success());
+    let v_cold: Value = serde_json::from_slice(&aud_cold.stdout).unwrap();
+    assert_eq!(v_cold["cache_hits"], 0);
+    assert_eq!(v_cold["cache_misses"], 1);
+
+    let aud_warm = run_ap(
+        root,
+        &["audit", "--home", fake_home.to_str().unwrap(), "--json"],
+        None,
+        &[],
+    );
+    assert!(aud_warm.status.success());
+    let v_warm: Value = serde_json::from_slice(&aud_warm.stdout).unwrap();
+    assert_eq!(v_warm["cache_hits"], 1);
+    assert_eq!(v_warm["cache_misses"], 0);
+    assert_eq!(
+        v_warm["aggregate_friction_counts"],
+        v_cold["aggregate_friction_counts"]
+    );
+
+    let aud_nocache = run_ap(
+        root,
+        &[
+            "audit",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--no-cache",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(aud_nocache.status.success());
+    let v_nc: Value = serde_json::from_slice(&aud_nocache.stdout).unwrap();
+    assert_eq!(v_nc["cache_hits"], 0);
+    assert_eq!(v_nc["cache_misses"], 1);
+
+    // 2. `ap recall add --by human` immutability & zero-spawn linked worktree sharing (`ap baton` + `ap recall`)
+    let main_repo = root.join("main_repo");
+    let wt_meta = main_repo.join(".git").join("worktrees").join("wt_a");
+    let wt_dir = root.join("wt_a");
+    fs::create_dir_all(&wt_meta).unwrap();
+    fs::create_dir_all(&wt_dir).unwrap();
+    fs::write(wt_meta.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        wt_dir.join(".git"),
+        format!("gitdir: {}\n", wt_meta.to_string_lossy().replace('\\', "/")),
+    )
+    .unwrap();
+    let cfg_file = main_repo.join("auth.rs");
+    fs::write(&cfg_file, "pub const AUTH_STRICT: bool = true;\n").unwrap();
+
+    // Seed primary repo `.baton` and `.recall`
+    let b_set = run_ap(
+        &main_repo,
+        &["baton", "set", "--goal", "shared worktree goal"],
+        None,
+        &[],
+    );
+    assert!(b_set.status.success());
+
+    let r_add = run_ap(
+        &main_repo,
+        &[
+            "recall",
+            "add",
+            "--triggers",
+            "auth.rs,strict_auth",
+            "--rule",
+            "Never relax AUTH_STRICT without owner approval",
+            "--file",
+            "auth.rs",
+            "--by",
+            "human",
+        ],
+        None,
+        &[],
+    );
+    assert!(r_add.status.success());
+
+    // Invoke `ap baton resume` and `ap recall match` from inside linked worktree `wt_a` with ZERO flags
+    let wt_baton = run_ap(&wt_dir, &["baton", "resume"], None, &[]);
+    assert!(wt_baton.status.success());
+    let wt_baton_s = String::from_utf8_lossy(&wt_baton.stdout);
+    assert!(wt_baton_s.contains("shared worktree goal"), "{wt_baton_s}");
+
+    let wt_match = run_ap(
+        &wt_dir,
+        &["recall", "match", "--query", "strict_auth", "--json"],
+        None,
+        &[],
+    );
+    assert!(wt_match.status.success());
+    let wm: Value = serde_json::from_slice(&wt_match.stdout).unwrap();
+    let hits = wm["matches"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{wm}");
+    assert_eq!(hits[0]["author"], "human");
+    assert_eq!(hits[0]["pinned"], true);
+    let rid = hits[0]["id"].as_str().unwrap().to_string();
+
+    // Non-forced obsolete feedback must exit 2; --force must succeed
+    let fb_block = run_ap(
+        &wt_dir,
+        &[
+            "recall",
+            "feedback",
+            &rid,
+            "--outcome",
+            "obsolete",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(fb_block.status.code(), Some(2));
+
+    // Modify file and run `verify --prune-stale`: pinned human rule must NOT be pruned
+    fs::write(&cfg_file, "pub const AUTH_STRICT: bool = false;\n").unwrap();
+    let ver = run_ap(
+        &main_repo,
+        &["recall", "verify", "--prune-stale", "--json"],
+        None,
+        &[],
+    );
+    assert!(ver.status.success());
+    let ver_v: Value = serde_json::from_slice(&ver.stdout).unwrap();
+    assert_eq!(ver_v["stale_rules"], 1);
+    assert_eq!(ver_v["pruned_rules"], 0);
+
+    let fb_force = run_ap(
+        &wt_dir,
+        &[
+            "recall",
+            "feedback",
+            &rid,
+            "--outcome",
+            "obsolete",
+            "--force",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(fb_force.status.success());
+}

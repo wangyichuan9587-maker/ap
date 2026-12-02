@@ -29,6 +29,10 @@ fn default_weight() -> f64 {
     1.0
 }
 
+fn is_default_author(a: &str) -> bool {
+    a.is_empty() || a.eq_ignore_ascii_case("agent")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleMatch {
     pub id: String,
@@ -61,6 +65,10 @@ pub struct RuleMatch {
     pub outcome_neg: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub status: String,
+    #[serde(default, skip_serializing_if = "is_default_author")]
+    pub author: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +116,8 @@ pub struct StaleRuleEntry {
     pub triggers: String,
     pub source_file: String,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +147,9 @@ struct Cli {
     /// Optional custom SQLite vault path (file or directory; overrides RECALL_HOME and .recall/vault.db)
     #[arg(long, global = true)]
     store: Option<PathBuf>,
+    /// Resolve vault in the primary git repo root when invoked inside a linked git worktree
+    #[arg(long, global = true)]
+    shared_worktree: bool,
     #[command(subcommand)]
     subcmd: SubCmd,
 }
@@ -171,6 +184,12 @@ enum SubCmd {
         /// Optional explicit assumptions
         #[arg(long = "assumptions", default_value = "")]
         assumptions: String,
+        /// Author provenance (`agent` default, or `human` which auto-pins the rule against automated pruning/obsolescence)
+        #[arg(long = "by", default_value = "agent")]
+        by: String,
+        /// Pin this rule against automated pruning and non-forced obsolescence
+        #[arg(long, alias = "immutable")]
+        pin: bool,
     },
     /// Retrieve top-K matching rules in <1ms
     Match {
@@ -208,6 +227,9 @@ enum SubCmd {
         outcome: String,
         #[arg(long, default_value = "")]
         note: String,
+        /// Force marking a pinned or human-authored rule obsolete
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -384,10 +406,114 @@ fn scope_matches(row_scope: &str, requested_scopes: &[String]) -> bool {
         .any(|t| requested_scopes.iter().any(|req| req == t))
 }
 
+/// Pure-Rust zero-spawn `.git` / `commondir` linked-worktree root resolver (<0.2ms).
+/// Returns `Some(main_repo_root)` when `start` is inside a linked git worktree whose `.git` file
+/// points to `<main>/.git/worktrees/<name>` containing a `commondir` file.
+pub fn resolve_git_common_root(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return None;
+        }
+        if dot_git.is_file() {
+            let raw = fs::read_to_string(&dot_git).ok()?;
+            let first_line = raw.lines().next()?.trim();
+            let gitdir_raw = first_line
+                .strip_prefix("gitdir:")
+                .or_else(|| first_line.strip_prefix("GITDIR:"))?
+                .trim();
+            if gitdir_raw.is_empty() {
+                return None;
+            }
+            let gitdir_path = {
+                let p = PathBuf::from(gitdir_raw);
+                if p.is_absolute() {
+                    p
+                } else {
+                    dir.join(p)
+                }
+            };
+            let commondir_file = gitdir_path.join("commondir");
+            if !commondir_file.is_file() {
+                return None;
+            }
+            let common_raw = fs::read_to_string(&commondir_file).ok()?;
+            let common_trim = common_raw.trim();
+            if common_trim.is_empty() {
+                return None;
+            }
+            let common_git_dir = {
+                let p = PathBuf::from(common_trim);
+                if p.is_absolute() {
+                    p
+                } else {
+                    gitdir_path.join(p)
+                }
+            };
+            if !common_git_dir.exists() {
+                return None;
+            }
+            let canon_git_dir = fs::canonicalize(&common_git_dir).unwrap_or(common_git_dir);
+            let main_root = canon_git_dir.parent()?.to_path_buf();
+            if main_root.is_dir() {
+                return Some(main_root);
+            }
+            return None;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn env_shared_worktree_enabled() -> bool {
+    std::env::var("AP_SHARED_WORKTREE")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
 pub fn vault_path(cwd: &Path) -> PathBuf {
-    let base = match std::env::var("RECALL_HOME") {
-        Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
-        _ => cwd.join(".recall"),
+    vault_path_with_opts(cwd, env_shared_worktree_enabled())
+}
+
+pub fn vault_path_with_opts(cwd: &Path, shared_worktree: bool) -> PathBuf {
+    let base = match std::env::var("RECALL_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("RECALL_STORE")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        }) {
+        Some(v) => {
+            let p = PathBuf::from(v);
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("db"))
+            {
+                if let Some(parent) = p.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                return p;
+            }
+            p
+        }
+        None => {
+            let local = cwd.join(".recall");
+            if local.exists() {
+                local
+            } else if let Some(main_root) = resolve_git_common_root(cwd) {
+                let shared = main_root.join(".recall");
+                if shared_worktree || shared.exists() {
+                    shared
+                } else {
+                    local
+                }
+            } else {
+                local
+            }
+        }
     };
     let _ = fs::create_dir_all(&base);
     let gi = base.join(".gitignore");
@@ -398,8 +524,16 @@ pub fn vault_path(cwd: &Path) -> PathBuf {
 }
 
 pub fn resolve_vault_path(cwd: &Path, store: Option<&Path>) -> PathBuf {
+    resolve_vault_path_with_opts(cwd, store, env_shared_worktree_enabled())
+}
+
+pub fn resolve_vault_path_with_opts(
+    cwd: &Path,
+    store: Option<&Path>,
+    shared_worktree: bool,
+) -> PathBuf {
     let Some(raw) = store.filter(|p| !p.as_os_str().is_empty()) else {
-        return vault_path(cwd);
+        return vault_path_with_opts(cwd, shared_worktree);
     };
     let resolved = if raw.is_absolute() {
         raw.to_path_buf()
@@ -652,6 +786,8 @@ fn vault_needs_migration(conn: &Connection) -> rusqlite::Result<bool> {
         "outcome_pos",
         "outcome_neg",
         "status",
+        "author",
+        "pinned",
     ];
     if rules_cols.is_empty() || required_cols.iter().any(|c| !rules_cols.contains(*c)) {
         return Ok(true);
@@ -693,7 +829,9 @@ fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             derived_constraint TEXT NOT NULL DEFAULT '',
             outcome_pos INTEGER NOT NULL DEFAULT 0,
             outcome_neg INTEGER NOT NULL DEFAULT 0,
-            status TEXT NOT NULL DEFAULT 'active'
+            status TEXT NOT NULL DEFAULT 'active',
+            author TEXT NOT NULL DEFAULT 'agent',
+            pinned INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS sync_files (
             file_path TEXT PRIMARY KEY,
@@ -770,6 +908,14 @@ fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
         (
             "status",
             "ALTER TABLE rules ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+        ),
+        (
+            "author",
+            "ALTER TABLE rules ADD COLUMN author TEXT NOT NULL DEFAULT 'agent'",
+        ),
+        (
+            "pinned",
+            "ALTER TABLE rules ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
         if !existing_cols.contains(col) {
@@ -1005,6 +1151,41 @@ pub fn add_rule_iosm(
     derived_constraint: &str,
     assumptions: &str,
 ) -> rusqlite::Result<String> {
+    add_rule_iosm_authored(
+        conn,
+        cwd,
+        triggers,
+        rule,
+        kind,
+        source_file,
+        scope,
+        weight,
+        section,
+        evidence_ref,
+        derived_constraint,
+        assumptions,
+        "agent",
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_rule_iosm_authored(
+    conn: &Connection,
+    cwd: &Path,
+    triggers: &str,
+    rule: &str,
+    kind: &str,
+    source_file: &str,
+    scope: &str,
+    weight: f64,
+    section: &str,
+    evidence_ref: &str,
+    derived_constraint: &str,
+    assumptions: &str,
+    author: &str,
+    pin: bool,
+) -> rusqlite::Result<String> {
     let norm_rule = rule.split_whitespace().collect::<Vec<_>>().join(" ");
     let norm_trig = triggers
         .split(',')
@@ -1018,6 +1199,11 @@ pub fn add_rule_iosm(
     let norm_ev = evidence_ref.trim().to_string();
     let norm_dc = derived_constraint.trim().to_string();
     let norm_assump = assumptions.trim().to_string();
+    let norm_author = match author.trim().to_ascii_lowercase().as_str() {
+        "human" => "human",
+        _ => "agent",
+    };
+    let eff_pinned: i64 = if pin || norm_author == "human" { 1 } else { 0 };
     let eff_weight = if weight.is_finite() {
         weight.clamp(0.05, 100.0)
     } else {
@@ -1064,8 +1250,8 @@ pub fn add_rule_iosm(
     };
 
     conn.execute(
-        "INSERT INTO rules (id, kind, triggers, rule, search_tokens, hits, created_at, last_hit_at, source_file, source_hash, git_commit, scope, weight, section, origin, evidence_ref, assumptions, derived_constraint, outcome_pos, outcome_neg, status)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, 'manual', ?13, ?14, ?15, 0, 0, 'active')
+        "INSERT INTO rules (id, kind, triggers, rule, search_tokens, hits, created_at, last_hit_at, source_file, source_hash, git_commit, scope, weight, section, origin, evidence_ref, assumptions, derived_constraint, outcome_pos, outcome_neg, status, author, pinned)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, 'manual', ?13, ?14, ?15, 0, 0, 'active', ?16, ?17)
          ON CONFLICT(id) DO UPDATE SET
              kind=excluded.kind,
              triggers=excluded.triggers,
@@ -1081,7 +1267,9 @@ pub fn add_rule_iosm(
              assumptions=CASE WHEN excluded.assumptions != '' THEN excluded.assumptions ELSE rules.assumptions END,
              derived_constraint=CASE WHEN excluded.derived_constraint != '' THEN excluded.derived_constraint ELSE rules.derived_constraint END,
              status='active',
-             origin='manual'",
+             origin='manual',
+             author=CASE WHEN LOWER(rules.author) = 'human' OR LOWER(excluded.author) = 'human' THEN 'human' ELSE excluded.author END,
+             pinned=MAX(rules.pinned, excluded.pinned)",
         params![
             rule_id,
             kind,
@@ -1097,7 +1285,9 @@ pub fn add_rule_iosm(
             norm_section,
             norm_ev,
             norm_assump,
-            norm_dc
+            norm_dc,
+            norm_author,
+            eff_pinned
         ],
     )?;
     conn.execute("DELETE FROM rules_fts WHERE id = ?1", params![rule_id])?;
@@ -1181,6 +1371,8 @@ struct StoredRow {
     outcome_pos: i64,
     outcome_neg: i64,
     status: String,
+    author: String,
+    pinned: bool,
 }
 
 fn is_negative_kind(kind: &str) -> bool {
@@ -1331,50 +1523,122 @@ pub fn match_rules_iosm(
     }
 
     if !q_tokens.is_empty() {
-        let fts_expr = q_tokens
-            .iter()
-            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        if let Ok(mut fts_stmt) = conn.prepare(
-            "SELECT f.id, bm25(rules_fts) AS rank, r.kind, r.scope, r.status \
-             FROM rules_fts f JOIN rules r ON r.id = f.id \
-             WHERE rules_fts MATCH ?1 ORDER BY rank",
-        ) {
-            if let Ok(rows) = fts_stmt.query_map(params![fts_expr], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, f64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3).unwrap_or_default(),
-                    r.get::<_, String>(4).unwrap_or_else(|_| "active".into()),
-                ))
-            }) {
-                let mut matched_in_scope = 0usize;
-                for (rid, rank, kind, scope, status) in rows.flatten() {
-                    if excluded_statuses
-                        .iter()
-                        .any(|st| st.eq_ignore_ascii_case(&status))
-                    {
-                        continue;
-                    }
-                    if !kind_matches_filter(&kind, &requested_kinds) {
-                        continue;
-                    }
-                    if !scope_matches(&scope, &requested_scopes) {
-                        continue;
-                    }
-                    let boost = (-rank).max(0.5);
-                    *fts_boosts.entry(rid.clone()).or_insert(0.0) += boost;
-                    if candidate_seen.insert(rid.clone()) {
-                        candidate_ids.push(rid);
-                    }
-                    matched_in_scope += 1;
-                    if matched_in_scope >= 160 {
-                        break;
+        let quote_fts = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
+        let mut run_fts_query = |expr: &str, max_rows: usize, boost_scale: f64| -> usize {
+            let mut added = 0usize;
+            if let Ok(mut fts_stmt) = conn.prepare(
+                "SELECT f.id, bm25(rules_fts) AS rank, r.kind, r.scope, r.status \
+                 FROM rules_fts f JOIN rules r ON r.id = f.id \
+                 WHERE rules_fts MATCH ?1 ORDER BY rank",
+            ) {
+                if let Ok(rows) = fts_stmt.query_map(params![expr], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3).unwrap_or_default(),
+                        r.get::<_, String>(4).unwrap_or_else(|_| "active".into()),
+                    ))
+                }) {
+                    for (rid, rank, kind, scope, status) in rows.flatten() {
+                        if excluded_statuses
+                            .iter()
+                            .any(|st| st.eq_ignore_ascii_case(&status))
+                        {
+                            continue;
+                        }
+                        if !kind_matches_filter(&kind, &requested_kinds) {
+                            continue;
+                        }
+                        if !scope_matches(&scope, &requested_scopes) {
+                            continue;
+                        }
+                        let boost = (-rank).max(0.5) * boost_scale;
+                        let slot = fts_boosts.entry(rid.clone()).or_insert(0.0);
+                        if boost > *slot {
+                            *slot = boost;
+                        }
+                        if candidate_seen.insert(rid.clone()) {
+                            candidate_ids.push(rid);
+                            added += 1;
+                        } else {
+                            added += 1;
+                        }
+                        if added >= max_rows {
+                            break;
+                        }
                     }
                 }
             }
+            added
+        };
+
+        // Cardinality-guided Phase A:
+        // Probe bounded postings count (LIMIT 201, no ORDER BY/JOIN, <0.05ms/token) to separate
+        // selective rare tokens from ubiquitous noise tokens on 10K+ rule vaults.
+        const RARE_POSTING_CAP: usize = 200;
+        let mut rare_tokens: Vec<(usize, String)> = Vec::new();
+        let mut common_tokens: Vec<String> = Vec::new();
+        if let Ok(mut probe_stmt) =
+            conn.prepare("SELECT rowid FROM rules_fts WHERE rules_fts MATCH ?1 LIMIT 201")
+        {
+            for tok in &q_tokens {
+                let q = quote_fts(tok);
+                let cnt = probe_stmt
+                    .query_map(params![q], |r| r.get::<_, i64>(0))
+                    .map(|it| it.count())
+                    .unwrap_or(0);
+                if cnt == 0 {
+                    continue;
+                } else if cnt <= RARE_POSTING_CAP {
+                    rare_tokens.push((cnt, tok.clone()));
+                } else {
+                    common_tokens.push(tok.clone());
+                }
+            }
+        }
+        rare_tokens.sort_by_key(|(cnt, _)| *cnt);
+
+        let mut matched_in_scope = 0usize;
+
+        // Step A1: Selective AND fast-path on top 2-3 rarest matching tokens (<0.2ms)
+        if rare_tokens.len() >= 2 {
+            let and_terms: Vec<String> = rare_tokens
+                .iter()
+                .take(3)
+                .map(|(_, t)| quote_fts(t))
+                .collect();
+            let and_expr = and_terms.join(" AND ");
+            matched_in_scope += run_fts_query(&and_expr, 64, 1.15);
+            if matched_in_scope == 0 && rare_tokens.len() >= 2 {
+                let pair_expr = format!(
+                    "{} AND {}",
+                    quote_fts(&rare_tokens[0].1),
+                    quote_fts(&rare_tokens[1].1)
+                );
+                matched_in_scope += run_fts_query(&pair_expr, 64, 1.15);
+            }
+        }
+
+        // Step A2: Rare-token OR union (every posting list <= 200 rows -> sub-ms on 10K+ vaults)
+        if !rare_tokens.is_empty() {
+            let rare_or = rare_tokens
+                .iter()
+                .map(|(_, t)| quote_fts(t))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            matched_in_scope += run_fts_query(&rare_or, 160, 1.0);
+        }
+
+        // Step A3: Full OR fallback ONLY when rare tokens yielded 0 in-scope candidates
+        // (e.g. query contains exclusively ubiquitous tokens, or rare hits were outside requested scope/kind)
+        if matched_in_scope == 0 && !common_tokens.is_empty() {
+            let full_or = common_tokens
+                .iter()
+                .map(|t| quote_fts(t))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let _ = run_fts_query(&full_or, 160, 1.0);
         }
     }
 
@@ -1450,7 +1714,7 @@ pub fn match_rules_iosm(
         let sql = format!(
             "SELECT id, kind, triggers, rule, hits, created_at, source_file, source_hash, \
              scope, weight, section, evidence_ref, assumptions, derived_constraint, \
-             outcome_pos, outcome_neg, status FROM rules WHERE id IN ({placeholders})"
+             outcome_pos, outcome_neg, status, author, pinned FROM rules WHERE id IN ({placeholders})"
         );
         let mut stmt = conn.prepare(&sql)?;
         let params_refs: Vec<&dyn rusqlite::ToSql> = candidate_ids
@@ -1458,6 +1722,8 @@ pub fn match_rules_iosm(
             .map(|id| id as &dyn rusqlite::ToSql)
             .collect();
         let iter = stmt.query_map(params_refs.as_slice(), |r| {
+            let author: String = r.get(17).unwrap_or_else(|_| "agent".into());
+            let pinned_i: i64 = r.get(18).unwrap_or(0);
             Ok((
                 r.get::<_, String>(0)?,
                 StoredRow {
@@ -1477,6 +1743,8 @@ pub fn match_rules_iosm(
                     outcome_pos: r.get(14).unwrap_or(0),
                     outcome_neg: r.get(15).unwrap_or(0),
                     status: r.get(16).unwrap_or_else(|_| "active".into()),
+                    pinned: pinned_i != 0 || author.eq_ignore_ascii_case("human"),
+                    author,
                 },
             ))
         })?;
@@ -1637,6 +1905,8 @@ pub fn match_rules_iosm(
                 outcome_pos: r.outcome_pos,
                 outcome_neg: r.outcome_neg,
                 status: r.status.clone(),
+                author: r.author.clone(),
+                pinned: r.pinned,
             });
         }
     }
@@ -1649,9 +1919,40 @@ pub fn record_feedback(
     conn: &Connection,
     rule_id: &str,
     outcome: &str,
+    note: &str,
+) -> Result<FeedbackReport, String> {
+    record_feedback_ex(conn, rule_id, outcome, note, false)
+}
+
+pub fn record_feedback_ex(
+    conn: &Connection,
+    rule_id: &str,
+    outcome: &str,
     _note: &str,
+    force: bool,
 ) -> Result<FeedbackReport, String> {
     let norm_outcome = outcome.trim().to_ascii_lowercase();
+    if matches!(norm_outcome.as_str(), "obsolete" | "retire") && !force {
+        let protected: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT author, pinned FROM rules WHERE id = ?1",
+                params![rule_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0).unwrap_or_default(),
+                        r.get::<_, i64>(1).unwrap_or(0),
+                    ))
+                },
+            )
+            .ok();
+        if let Some((author, pinned)) = protected {
+            if pinned != 0 || author.eq_ignore_ascii_case("human") {
+                return Err(format!(
+                    "rule `{rule_id}` is pinned/human-authored and cannot be marked obsolete without --force"
+                ));
+            }
+        }
+    }
     let changed = match norm_outcome.as_str() {
         "helpful" | "pos" | "positive" => conn
             .execute(
@@ -1717,7 +2018,21 @@ pub fn sync_baton_graph(
         }
         _ => match std::env::var("BATON_HOME") {
             Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
-            _ => cwd.join(".baton"),
+            _ => {
+                let local = cwd.join(".baton");
+                if local.exists() {
+                    local
+                } else if let Some(main_root) = resolve_git_common_root(cwd) {
+                    let shared = main_root.join(".baton");
+                    if shared.exists() {
+                        shared
+                    } else {
+                        local
+                    }
+                } else {
+                    local
+                }
+            }
         },
     };
     let graph_file = if baton_dir.is_file() {
@@ -2675,7 +2990,9 @@ pub fn sync_path(
             }
             let old_ids: Vec<String> = {
                 let mut st = tx
-                    .prepare("SELECT id FROM rules WHERE source_file = ?1 AND origin = 'sync'")
+                    .prepare(
+                        "SELECT id FROM rules WHERE source_file = ?1 AND origin = 'sync' AND pinned = 0 AND LOWER(author) != 'human'",
+                    )
                     .map_err(|e| e.to_string())?;
                 let rows = st
                     .query_map(params![tracked_fp], |r| r.get::<_, String>(0))
@@ -2685,12 +3002,25 @@ pub fn sync_path(
             for oid in &old_ids {
                 let _ = tx.execute("DELETE FROM rules WHERE id = ?1", params![oid]);
                 let _ = tx.execute("DELETE FROM rules_fts WHERE id = ?1", params![oid]);
+                let _ = tx.execute(
+                    "DELETE FROM rule_path_triggers WHERE rule_id = ?1",
+                    params![oid],
+                );
             }
-            let _ = tx.execute(
-                "DELETE FROM sync_files WHERE file_path = ?1",
-                params![tracked_fp],
-            );
-            pruned_files += 1;
+            let remaining_pinned: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM rules WHERE source_file = ?1 AND origin = 'sync' AND (pinned != 0 OR LOWER(author) = 'human')",
+                    params![tracked_fp],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if remaining_pinned == 0 {
+                let _ = tx.execute(
+                    "DELETE FROM sync_files WHERE file_path = ?1",
+                    params![tracked_fp],
+                );
+                pruned_files += 1;
+            }
         }
     }
 
@@ -2716,15 +3046,19 @@ pub fn verify_vault(
     cwd: &Path,
     prune_stale: bool,
 ) -> rusqlite::Result<VerifyReport> {
-    let mut stmt =
-        conn.prepare("SELECT id, kind, triggers, source_file, source_hash FROM rules")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, triggers, source_file, source_hash, author, pinned FROM rules",
+    )?;
     let rows = stmt.query_map([], |r| {
+        let author: String = r.get(5).unwrap_or_else(|_| "agent".into());
+        let pinned_i: i64 = r.get(6).unwrap_or(0);
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
+            pinned_i != 0 || author.eq_ignore_ascii_case("human"),
         ))
     })?;
     let mut total_rules = 0usize;
@@ -2732,7 +3066,7 @@ pub fn verify_vault(
     let mut fresh_rules = 0usize;
     let mut stale_entries = Vec::new();
     for item in rows {
-        let (id, kind, triggers, source_file, source_hash) = item?;
+        let (id, kind, triggers, source_file, source_hash, pinned) = item?;
         total_rules += 1;
         if source_file.is_empty() || source_hash.is_empty() {
             continue;
@@ -2746,6 +3080,7 @@ pub fn verify_vault(
                 triggers,
                 source_file,
                 reason,
+                pinned,
             });
         } else {
             fresh_rules += 1;
@@ -2754,6 +3089,9 @@ pub fn verify_vault(
     let mut pruned_rules = 0usize;
     if prune_stale {
         for entry in &stale_entries {
+            if entry.pinned {
+                continue;
+            }
             let n = conn.execute("DELETE FROM rules WHERE id = ?1", params![entry.id])?;
             let _ = conn.execute("DELETE FROM rules_fts WHERE id = ?1", params![entry.id]);
             let _ = conn.execute(
@@ -2810,7 +3148,8 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let db_path = resolve_vault_path(&cwd, cli.store.as_deref());
+    let shared_wt = cli.shared_worktree || env_shared_worktree_enabled();
+    let db_path = resolve_vault_path_with_opts(&cwd, cli.store.as_deref(), shared_wt);
 
     if let SubCmd::Sync {
         path,
@@ -2912,7 +3251,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             evidence_ref,
             derived_constraint,
             assumptions,
-        } => match add_rule_iosm(
+            by,
+            pin,
+        } => match add_rule_iosm_authored(
             &conn,
             &cwd,
             &triggers,
@@ -2925,6 +3266,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             &evidence_ref,
             &derived_constraint,
             &assumptions,
+            &by,
+            pin,
         ) {
             Ok(rid) => {
                 let mut extra = String::new();
@@ -3063,8 +3406,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             id,
             outcome,
             note,
+            force,
             json: as_json,
-        } => match record_feedback(&conn, &id, &outcome, &note) {
+        } => match record_feedback_ex(&conn, &id, &outcome, &note, force) {
             Ok(rep) => {
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
@@ -3099,10 +3443,17 @@ pub fn run_cli(args: &[String]) -> i32 {
                         rep.pruned_rules
                     );
                     for s in rep.stale_entries {
-                        println!(
-                            "- [STALE: {}] id={} (`{}`) file=`{}`",
-                            s.reason, s.id, s.triggers, s.source_file
-                        );
+                        if s.pinned {
+                            println!(
+                                "- [PINNED-STALE: {}] id={} (`{}`) file=`{}` (protected from prune)",
+                                s.reason, s.id, s.triggers, s.source_file
+                            );
+                        } else {
+                            println!(
+                                "- [STALE: {}] id={} (`{}`) file=`{}`",
+                                s.reason, s.id, s.triggers, s.source_file
+                            );
+                        }
                     }
                 }
                 0
@@ -3135,7 +3486,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         SubCmd::Prune { stale_days } => {
             let cutoff = now_epoch() - stale_days * 86400;
             let stale_ids: Vec<String> = conn
-                .prepare("SELECT id FROM rules WHERE hits = 0 AND created_at < ?1")
+                .prepare("SELECT id FROM rules WHERE hits = 0 AND created_at < ?1 AND pinned = 0 AND LOWER(author) != 'human'")
                 .and_then(|mut st| {
                     let rows = st.query_map(params![cutoff], |r| r.get::<_, String>(0))?;
                     Ok(rows.flatten().collect())
@@ -3990,5 +4341,162 @@ mod tests {
 
         drop(conn);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn human_and_pinned_rules_survive_verify_prune_and_require_force_for_obsolete() {
+        let dir = std::env::temp_dir().join(format!("ap_recall_pin_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_file = dir.join("auth.rs");
+        fs::write(&src_file, "pub fn check() -> bool { true }\n").unwrap();
+        let db = dir.join("vault.db");
+        let conn = open_vault(&db).unwrap();
+
+        let human_id = add_rule_iosm_authored(
+            &conn,
+            &dir,
+            "auth.rs,token_check",
+            "Never disable signature verification in auth.rs",
+            "gotcha",
+            "auth.rs",
+            "sec",
+            1.0,
+            "",
+            "",
+            "",
+            "",
+            "human",
+            false,
+        )
+        .unwrap();
+        let agent_id = add_rule_iosm_authored(
+            &conn,
+            &dir,
+            "auth.rs,temp_note",
+            "Temporary agent note on auth.rs",
+            "note",
+            "auth.rs",
+            "sec",
+            1.0,
+            "",
+            "",
+            "",
+            "",
+            "agent",
+            false,
+        )
+        .unwrap();
+
+        // Re-adding as agent must NOT downgrade human/pinned status
+        let _ = add_rule_iosm(
+            &conn,
+            &dir,
+            "auth.rs,token_check",
+            "Never disable signature verification in auth.rs",
+            "gotcha",
+            "auth.rs",
+            "sec",
+            1.0,
+            "",
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+
+        let (hits, _) = match_rules_iosm(
+            &conn,
+            &dir,
+            "token_check",
+            &["auth.rs".into()],
+            5,
+            None,
+            Some("sec"),
+            0,
+            Some(0),
+            "obsolete",
+        )
+        .unwrap();
+        let h_hit = hits.iter().find(|h| h.id == human_id).unwrap();
+        assert_eq!(h_hit.author, "human");
+        assert!(h_hit.pinned);
+
+        // Non-forced obsolete feedback must fail on human/pinned rule
+        let err = record_feedback_ex(&conn, &human_id, "obsolete", "", false).unwrap_err();
+        assert!(err.contains("--force"), "{err}");
+
+        // Modify source file to make both rules stale, then prune-stale
+        fs::write(&src_file, "pub fn check() -> bool { false }\n").unwrap();
+        let rep = verify_vault(&conn, &dir, true).unwrap();
+        assert_eq!(rep.stale_rules, 2);
+        assert_eq!(
+            rep.pruned_rules, 1,
+            "only unpinned agent rule may be pruned"
+        );
+        assert!(rep
+            .stale_entries
+            .iter()
+            .any(|e| e.id == human_id && e.pinned));
+
+        // Human rule still exists; forced obsolete succeeds
+        let fb =
+            record_feedback_ex(&conn, &human_id, "obsolete", "retired by owner", true).unwrap();
+        assert_eq!(fb.status, "obsolete");
+        let agent_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM rules WHERE id = ?1",
+                params![agent_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(agent_exists, 0);
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_spawn_git_worktree_commondir_resolves_shared_recall_vault() {
+        let base = std::env::temp_dir().join(format!("ap_recall_wt_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let main_repo = base.join("main-repo");
+        let wt_meta = main_repo.join(".git").join("worktrees").join("wt-1");
+        let wt_dir = base.join("wt-1");
+        let wt_sub = wt_dir.join("crates").join("sub");
+        fs::create_dir_all(&wt_meta).unwrap();
+        fs::create_dir_all(&wt_sub).unwrap();
+        fs::write(wt_meta.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_meta.to_string_lossy().replace('\\', "/")),
+        )
+        .unwrap();
+
+        let resolved_main = resolve_git_common_root(&wt_sub).expect("must resolve linked worktree");
+        assert_eq!(
+            fs::canonicalize(&resolved_main).unwrap(),
+            fs::canonicalize(&main_repo).unwrap()
+        );
+        // Primary repo root returns None (not a linked worktree)
+        assert!(resolve_git_common_root(&main_repo).is_none());
+
+        // When main repo already has `.recall/`, worktree resolves to it automatically
+        fs::create_dir_all(main_repo.join(".recall")).unwrap();
+        let db_auto = resolve_vault_path_with_opts(&wt_sub, None, false);
+        assert_eq!(
+            fs::canonicalize(db_auto.parent().unwrap()).unwrap(),
+            fs::canonicalize(main_repo.join(".recall")).unwrap()
+        );
+
+        // When worktree has its own local `.recall/`, local takes precedence
+        fs::create_dir_all(wt_sub.join(".recall")).unwrap();
+        let db_local = resolve_vault_path_with_opts(&wt_sub, None, true);
+        assert_eq!(
+            fs::canonicalize(db_local.parent().unwrap()).unwrap(),
+            fs::canonicalize(wt_sub.join(".recall")).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -12,6 +12,8 @@ use std::time::{Instant, UNIX_EPOCH};
 
 const MAX_LINE_PARSE_BYTES: usize = 128 * 1024;
 const MAX_FILE_TAIL_BYTES: u64 = 16 * 1024 * 1024;
+const AUDIT_CACHE_SCHEMA_VERSION: u32 = 1;
+const AUDIT_CACHE_MAX_ENTRIES: usize = 2048;
 const MODEL_FAMILIES: [&str; 7] = [
     "deepseek", "claude", "openai", "gemini", "grok", "qwen", "other",
 ];
@@ -31,6 +33,9 @@ struct AuditCli {
     /// Emit a strictly anonymized, zero-PII Maintainer Brief mapping top observed process bottlenecks directly to `ap` source modules
     #[arg(long)]
     maintainer: bool,
+    /// Bypass the memoized transcript cursor cache (`audit-cache.json`) and force a full cold rescan
+    #[arg(long)]
+    no_cache: bool,
     #[arg(long)]
     json: bool,
 }
@@ -90,6 +95,104 @@ impl Counters {
 struct SessionScan {
     counters: Counters,
     model_family: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuditCacheEntry {
+    size_bytes: u64,
+    mtime_unix_secs: u64,
+    mtime_subsec_nanos: u32,
+    counters: Counters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_family: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AuditCacheFile {
+    schema_version: u32,
+    #[serde(default)]
+    entries: HashMap<String, AuditCacheEntry>,
+}
+
+fn canonical_allowlisted_family(raw: Option<&str>) -> Option<&'static str> {
+    let s = raw?;
+    MODEL_FAMILIES.iter().copied().find(|&f| f == s)
+}
+
+fn normalize_cache_path(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+type FileStamp = (u64, u64, u32);
+
+fn stamp_from_meta(meta: &fs::Metadata) -> FileStamp {
+    let size = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    (size, mtime.as_secs(), mtime.subsec_nanos())
+}
+
+fn audit_cache_path(home: &Path, explicit_home: bool) -> PathBuf {
+    if !explicit_home {
+        if let Some(ap_home) = std::env::var_os("AP_HOME") {
+            let trimmed = ap_home.to_string_lossy();
+            if !trimmed.trim().is_empty() {
+                return PathBuf::from(trimmed.trim()).join("audit-cache.json");
+            }
+        }
+    }
+    home.join(".ap").join("audit-cache.json")
+}
+
+fn load_audit_cache(path: &Path) -> AuditCacheFile {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return AuditCacheFile {
+            schema_version: AUDIT_CACHE_SCHEMA_VERSION,
+            entries: HashMap::new(),
+        };
+    };
+    let Ok(parsed) = serde_json::from_str::<AuditCacheFile>(&raw) else {
+        return AuditCacheFile {
+            schema_version: AUDIT_CACHE_SCHEMA_VERSION,
+            entries: HashMap::new(),
+        };
+    };
+    if parsed.schema_version != AUDIT_CACHE_SCHEMA_VERSION {
+        return AuditCacheFile {
+            schema_version: AUDIT_CACHE_SCHEMA_VERSION,
+            entries: HashMap::new(),
+        };
+    }
+    parsed
+}
+
+fn save_audit_cache_atomic(path: &Path, cache: &AuditCacheFile) {
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if fs::write(&tmp, bytes).is_err() {
+        return;
+    }
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(path);
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
 }
 
 /// Strictly map arbitrary raw model strings to an allowlisted public family name (never leaks custom/private endpoints).
@@ -875,13 +978,69 @@ fn collect_matching_files(
     root: &Path,
     suffix_or_name: &str,
     prefix_opt: Option<&str>,
-) -> Vec<PathBuf> {
-    let mut found: Vec<(u64, PathBuf)> = Vec::new();
-    fn walk(d: &Path, suf: &str, pref: Option<&str>, out: &mut Vec<(u64, PathBuf)>) {
+) -> Vec<(PathBuf, FileStamp)> {
+    let mut found: Vec<(u64, u32, u64, PathBuf)> = Vec::new();
+    if !root.is_dir() {
+        return Vec::new();
+    }
+
+    // Fast-path for Antigravity CLI brain layout: `<brain>/<conv>/.system_generated/logs/transcript.jsonl`
+    // Avoids walking tens of thousands of media/browser_sandbox/step artifacts.
+    if suffix_or_name == "transcript.jsonl" && prefix_opt.is_none() {
+        if let Ok(rd) = fs::read_dir(root) {
+            for entry in rd.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_dir() {
+                    continue;
+                }
+                let conv_dir = entry.path();
+                for cand in [
+                    conv_dir
+                        .join(".system_generated")
+                        .join("logs")
+                        .join("transcript.jsonl"),
+                    conv_dir.join("transcript.jsonl"),
+                ] {
+                    if let Ok(meta) = fs::metadata(&cand) {
+                        if meta.is_file() {
+                            let (sz, secs, nanos) = stamp_from_meta(&meta);
+                            found.push((secs, nanos, sz, cand));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        found.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+        return found
+            .into_iter()
+            .map(|(secs, nanos, sz, p)| (p, (sz, secs, nanos)))
+            .collect();
+    }
+
+    fn walk(
+        d: &Path,
+        depth: usize,
+        suf: &str,
+        pref: Option<&str>,
+        out: &mut Vec<(u64, u32, u64, PathBuf)>,
+    ) {
+        if depth > 4 {
+            return;
+        }
         let Ok(rd) = fs::read_dir(d) else { return };
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut matched_exact_here = false;
         for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
                 let os_nm = entry.file_name();
                 let dname = os_nm.to_string_lossy();
                 if matches!(
@@ -894,12 +1053,22 @@ fn collect_matching_files(
                         | "steps"
                         | ".user_uploaded"
                         | "browser"
+                        | "browser_sandbox"
+                        | "media"
+                        | "blobs"
+                        | "cache"
+                        | "tool-results"
+                        | "file-history"
+                        | "checkpoints"
+                        | "artifacts"
+                        | "subagents"
                 ) {
                     continue;
                 }
-                walk(&p, suf, pref, out);
-            } else if p.is_file() {
-                let nm = entry.file_name().to_string_lossy().to_string();
+                subdirs.push(entry.path());
+            } else if ft.is_file() {
+                let os_nm = entry.file_name();
+                let nm = os_nm.to_string_lossy();
                 let ok_name = if suf.starts_with('.') {
                     nm.ends_with(suf)
                 } else {
@@ -907,23 +1076,32 @@ fn collect_matching_files(
                 };
                 let ok_pref = pref.map(|pr| nm.starts_with(pr)).unwrap_or(true);
                 if ok_name && ok_pref {
-                    let mtime = entry
+                    if !suf.starts_with('.') {
+                        matched_exact_here = true;
+                    }
+                    let (sz, secs, nanos) = entry
                         .metadata()
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|dur| dur.as_millis() as u64)
-                        .unwrap_or(0);
-                    out.push((mtime, p));
+                        .map(|m| stamp_from_meta(&m))
+                        .unwrap_or((0, 0, 0));
+                    out.push((secs, nanos, sz, entry.path()));
                 }
             }
         }
+        // When looking for a per-session exact filename (e.g. `updates.jsonl`) and found in `d`,
+        // skip descending into `d`'s nested tool-output/cache child directories.
+        if !matched_exact_here {
+            for sub in subdirs {
+                walk(&sub, depth + 1, suf, pref, out);
+            }
+        }
     }
-    if root.is_dir() {
-        walk(root, suffix_or_name, prefix_opt, &mut found);
-    }
-    found.sort_by_key(|a| std::cmp::Reverse(a.0));
-    found.into_iter().map(|(_, p)| p).collect()
+
+    walk(root, 0, suffix_or_name, prefix_opt, &mut found);
+    found.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+    found
+        .into_iter()
+        .map(|(secs, nanos, sz, p)| (p, (sz, secs, nanos)))
+        .collect()
 }
 
 fn compute_half_comparison(per_session: &[Counters]) -> Option<Value> {
@@ -1224,6 +1402,16 @@ struct ModelFamilyAgg {
 }
 
 pub fn audit_home(home: &Path, max_per_harness: usize, compare: bool) -> Value {
+    audit_home_ex(home, max_per_harness, compare, false, true)
+}
+
+pub fn audit_home_ex(
+    home: &Path,
+    max_per_harness: usize,
+    compare: bool,
+    no_cache: bool,
+    explicit_home: bool,
+) -> Value {
     let t0 = Instant::now();
     type AuditSpec<'a> = (
         &'a str,
@@ -1281,27 +1469,81 @@ pub fn audit_home(home: &Path, max_per_harness: usize, compare: bool) -> Value {
         harness_idx: usize,
         file_idx: usize,
         path: PathBuf,
+        cache_key: String,
+        stamp: Option<(u64, u64, u32)>,
         scanner: fn(&Path) -> SessionScan,
     }
 
+    let cache_path = audit_cache_path(home, explicit_home);
+    let mut cache = if no_cache {
+        AuditCacheFile {
+            schema_version: AUDIT_CACHE_SCHEMA_VERSION,
+            entries: HashMap::new(),
+        }
+    } else {
+        load_audit_cache(&cache_path)
+    };
+
+    let mut per_harness_files: [Vec<(PathBuf, FileStamp)>; 6] = Default::default();
     let mut per_harness_counts = [0usize; 6];
+    std::thread::scope(|s| {
+        let handles: Vec<_> = specs
+            .iter()
+            .map(|(_, hdir, suf, pref, _)| {
+                s.spawn(move || {
+                    let mut files = collect_matching_files(hdir, suf, *pref);
+                    files.truncate(max_per_harness);
+                    files
+                })
+            })
+            .collect();
+        for (h_idx, handle) in handles.into_iter().enumerate() {
+            let files = handle.join().unwrap_or_default();
+            per_harness_counts[h_idx] = files.len();
+            per_harness_files[h_idx] = files;
+        }
+    });
+
+    let mut per_harness_scans: [Vec<Option<SessionScan>>; 6] =
+        std::array::from_fn(|i| vec![None; per_harness_counts[i]]);
     let mut jobs: Vec<ScanJob> = Vec::new();
-    for (h_idx, (_, hdir, suf, pref, scanner)) in specs.iter().enumerate() {
-        let mut files = collect_matching_files(hdir, suf, *pref);
-        files.truncate(max_per_harness);
-        per_harness_counts[h_idx] = files.len();
-        for (f_idx, path) in files.into_iter().enumerate() {
+    let mut cache_hits = 0usize;
+    let mut cache_misses = 0usize;
+
+    for (h_idx, (_, _, _, _, scanner)) in specs.iter().enumerate() {
+        for (f_idx, (path, stamp_val)) in per_harness_files[h_idx].iter().enumerate() {
+            let cache_key = format!("{h_idx}:{}", normalize_cache_path(path));
+            let stamp = Some(*stamp_val);
+            if !no_cache {
+                if let Some(entry) = cache.entries.get(&cache_key) {
+                    if entry.size_bytes == stamp_val.0
+                        && entry.mtime_unix_secs == stamp_val.1
+                        && entry.mtime_subsec_nanos == stamp_val.2
+                    {
+                        per_harness_scans[h_idx][f_idx] = Some(SessionScan {
+                            counters: entry.counters.clone(),
+                            model_family: canonical_allowlisted_family(
+                                entry.model_family.as_deref(),
+                            ),
+                        });
+                        cache_hits += 1;
+                        continue;
+                    }
+                }
+            }
+            cache_misses += 1;
             jobs.push(ScanJob {
                 harness_idx: h_idx,
                 file_idx: f_idx,
-                path,
+                path: path.clone(),
+                cache_key,
+                stamp,
                 scanner: *scanner,
             });
         }
     }
 
-    let mut per_harness_scans: [Vec<Option<SessionScan>>; 6] =
-        std::array::from_fn(|i| vec![None; per_harness_counts[i]]);
+    let new_cache_entries: Mutex<Vec<(String, AuditCacheEntry)>> = Mutex::new(Vec::new());
     if !jobs.is_empty() {
         let next_idx = AtomicUsize::new(0);
         let workers = std::thread::available_parallelism()
@@ -1319,11 +1561,53 @@ pub fn audit_home(home: &Path, max_per_harness: usize, compare: bool) -> Value {
                     }
                     let job = &jobs[idx];
                     let scan = (job.scanner)(&job.path);
+                    if !no_cache {
+                        if let Some((size_bytes, mtime_unix_secs, mtime_subsec_nanos)) = job.stamp {
+                            let entry = AuditCacheEntry {
+                                size_bytes,
+                                mtime_unix_secs,
+                                mtime_subsec_nanos,
+                                counters: scan.counters.clone(),
+                                model_family: scan.model_family.map(str::to_string),
+                            };
+                            new_cache_entries
+                                .lock()
+                                .unwrap()
+                                .push((job.cache_key.clone(), entry));
+                        }
+                    }
                     let mut guard = results_lock.lock().unwrap();
                     guard[job.harness_idx][job.file_idx] = Some(scan);
                 });
             }
         });
+    }
+
+    if !no_cache {
+        let freshly_scanned = new_cache_entries.into_inner().unwrap_or_default();
+        if !freshly_scanned.is_empty() || cache.entries.len() > AUDIT_CACHE_MAX_ENTRIES {
+            for (k, entry) in freshly_scanned {
+                cache.entries.insert(k, entry);
+            }
+            cache.entries.retain(|k, _| {
+                k.split_once(':')
+                    .map(|(_, p)| Path::new(p).exists())
+                    .unwrap_or(false)
+            });
+            if cache.entries.len() > AUDIT_CACHE_MAX_ENTRIES {
+                let mut ranked: Vec<(String, u64, u32)> = cache
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.mtime_unix_secs, v.mtime_subsec_nanos))
+                    .collect();
+                ranked.sort_by_key(|a| std::cmp::Reverse((a.1, a.2)));
+                for (drop_k, _, _) in ranked.into_iter().skip(AUDIT_CACHE_MAX_ENTRIES) {
+                    cache.entries.remove(&drop_k);
+                }
+            }
+            cache.schema_version = AUDIT_CACHE_SCHEMA_VERSION;
+            save_audit_cache_atomic(&cache_path, &cache);
+        }
     }
 
     let mut harnesses = serde_json::Map::new();
@@ -1449,6 +1733,8 @@ pub fn audit_home(home: &Path, max_per_harness: usize, compare: bool) -> Value {
     let mut out = json!({
         "privacy_guarantee": "100% local & strictly anonymized: zero prompts, zero code snippets, zero file paths, and zero raw model IDs/credentials emitted.",
         "elapsed_ms": elapsed_ms,
+        "cache_hits": cache_hits,
+        "cache_misses": cache_misses,
         "prompt_cache_hit_pct": prompt_cache_hit_pct,
         "harnesses_detected": harnesses,
         "model_families_detected": model_families_detected,
@@ -1472,12 +1758,19 @@ pub fn run_cli(args: &[String]) -> i32 {
             return code;
         }
     };
-    let home = if cli.home.trim().is_empty() {
+    let explicit_home = !cli.home.trim().is_empty();
+    let home = if !explicit_home {
         default_home_dir()
     } else {
         PathBuf::from(&cli.home)
     };
-    let report = audit_home(&home, cli.max_sessions, cli.compare);
+    let report = audit_home_ex(
+        &home,
+        cli.max_sessions,
+        cli.compare,
+        cli.no_cache,
+        explicit_home,
+    );
     if cli.json {
         println!(
             "{}",
@@ -1898,5 +2191,98 @@ mod tests {
         assert_eq!(agy["outputs_over_8kb"], 1);
         assert_eq!(agy["redundant_same_file_rereads"], 1);
         assert_eq!(report["model_families_detected"]["gemini"]["sessions"], 1);
+    }
+
+    #[test]
+    fn audit_memoized_cache_hits_partial_invalidation_and_corrupt_fallback() {
+        let tmp = std::env::temp_dir().join(format!("ap_audit_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pi_dir = tmp.join(".pi").join("agent").join("sessions");
+        fs::create_dir_all(&pi_dir).unwrap();
+        let s1 = pi_dir.join("s1.jsonl");
+        let s2 = pi_dir.join("s2.jsonl");
+        let mk_session = |cmd: &str| {
+            [
+                json!({
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "model": "deepseek-chat",
+                        "content": [{"type": "toolCall", "name": "bash", "arguments": {"command": cmd}}]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "type": "message",
+                    "message": {
+                        "role": "toolResult",
+                        "isError": true,
+                        "content": [{"type": "text", "text": "Failed to find expected lines"}]
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n")
+        };
+        fs::write(&s1, mk_session("python -c 'print(1)'")).unwrap();
+        fs::write(&s2, mk_session("grep -rn foo src")).unwrap();
+
+        // 1. Cold scan populates cache (0 hits, 2 misses)
+        let cold = audit_home_ex(&tmp, 10, false, false, true);
+        assert_eq!(cold["cache_hits"], 0);
+        assert_eq!(cold["cache_misses"], 2);
+        assert!(tmp.join(".ap").join("audit-cache.json").is_file());
+
+        // 2. Warm repeat scan hits 2/2 with bit-identical counters
+        let warm = audit_home_ex(&tmp, 10, false, false, true);
+        assert_eq!(warm["cache_hits"], 2);
+        assert_eq!(warm["cache_misses"], 0);
+        assert_eq!(
+            warm["aggregate_friction_counts"],
+            cold["aggregate_friction_counts"]
+        );
+        assert_eq!(warm["harnesses_detected"], cold["harnesses_detected"]);
+        assert_eq!(
+            warm["model_families_detected"],
+            cold["model_families_detected"]
+        );
+
+        // 3. Mutating only s1 invalidates ONLY s1 (1 hit, 1 miss)
+        fs::write(
+            &s1,
+            format!(
+                "{}\n{}",
+                mk_session("python -c 'print(1)'"),
+                mk_session("python -c 'print(2)'")
+            ),
+        )
+        .unwrap();
+        let partial = audit_home_ex(&tmp, 10, false, false, true);
+        assert_eq!(partial["cache_hits"], 1);
+        assert_eq!(partial["cache_misses"], 1);
+        assert_eq!(
+            partial["aggregate_friction_counts"]["adhoc_inline_python"],
+            2
+        );
+
+        // 4. --no-cache forces cold scan (0 hits, 2 misses)
+        let forced = audit_home_ex(&tmp, 10, false, true, true);
+        assert_eq!(forced["cache_hits"], 0);
+        assert_eq!(forced["cache_misses"], 2);
+
+        // 5. Corrupt cache JSON fails open cleanly and rebuilds cache
+        fs::write(tmp.join(".ap").join("audit-cache.json"), "{not-valid-json").unwrap();
+        let recovered = audit_home_ex(&tmp, 10, false, false, true);
+        assert_eq!(recovered["cache_hits"], 0);
+        assert_eq!(recovered["cache_misses"], 2);
+        assert_eq!(
+            recovered["aggregate_friction_counts"],
+            partial["aggregate_friction_counts"]
+        );
+        let warm_again = audit_home_ex(&tmp, 10, false, false, true);
+        assert_eq!(warm_again["cache_hits"], 2);
+        assert_eq!(warm_again["cache_misses"], 0);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

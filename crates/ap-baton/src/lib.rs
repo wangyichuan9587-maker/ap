@@ -98,6 +98,9 @@ impl Default for BatonState {
     about = "Compaction-proof state & cross-agent handoff capsule (<500 tokens)"
 )]
 struct Cli {
+    /// Resolve `.baton/` in the primary git repo root when invoked inside a linked git worktree
+    #[arg(long, global = true)]
+    shared_worktree: bool,
     #[command(subcommand)]
     subcmd: SubCmd,
 }
@@ -429,10 +432,95 @@ fn now_compact_stamp() -> String {
     format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}-{millis:03}")
 }
 
+/// Pure-Rust zero-spawn `.git` / `commondir` linked-worktree root resolver (<0.2ms).
+/// Returns `Some(main_repo_root)` when `start` is inside a linked git worktree whose `.git` file
+/// points to `<main>/.git/worktrees/<name>` containing a `commondir` file.
+pub fn resolve_git_common_root(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return None;
+        }
+        if dot_git.is_file() {
+            let raw = fs::read_to_string(&dot_git).ok()?;
+            let first_line = raw.lines().next()?.trim();
+            let gitdir_raw = first_line
+                .strip_prefix("gitdir:")
+                .or_else(|| first_line.strip_prefix("GITDIR:"))?
+                .trim();
+            if gitdir_raw.is_empty() {
+                return None;
+            }
+            let gitdir_path = {
+                let p = PathBuf::from(gitdir_raw);
+                if p.is_absolute() {
+                    p
+                } else {
+                    dir.join(p)
+                }
+            };
+            let commondir_file = gitdir_path.join("commondir");
+            if !commondir_file.is_file() {
+                return None;
+            }
+            let common_raw = fs::read_to_string(&commondir_file).ok()?;
+            let common_trim = common_raw.trim();
+            if common_trim.is_empty() {
+                return None;
+            }
+            let common_git_dir = {
+                let p = PathBuf::from(common_trim);
+                if p.is_absolute() {
+                    p
+                } else {
+                    gitdir_path.join(p)
+                }
+            };
+            if !common_git_dir.exists() {
+                return None;
+            }
+            let canon_git_dir = fs::canonicalize(&common_git_dir).unwrap_or(common_git_dir);
+            let main_root = canon_git_dir.parent()?.to_path_buf();
+            if main_root.is_dir() {
+                return Some(main_root);
+            }
+            return None;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn env_shared_worktree_enabled() -> bool {
+    std::env::var("AP_SHARED_WORKTREE")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
 pub fn baton_dir(cwd: &Path) -> PathBuf {
+    baton_dir_with_opts(cwd, env_shared_worktree_enabled())
+}
+
+pub fn baton_dir_with_opts(cwd: &Path, shared_worktree: bool) -> PathBuf {
     let base = match std::env::var("BATON_HOME") {
         Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
-        _ => cwd.join(".baton"),
+        _ => {
+            let local = cwd.join(".baton");
+            if local.exists() {
+                local
+            } else if let Some(main_root) = resolve_git_common_root(cwd) {
+                let shared = main_root.join(".baton");
+                if shared_worktree || shared.exists() {
+                    shared
+                } else {
+                    local
+                }
+            } else {
+                local
+            }
+        }
     };
     let _ = fs::create_dir_all(base.join("history"));
     let gi = base.join(".gitignore");
@@ -783,7 +871,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let base = baton_dir(&cwd);
+    let base = baton_dir_with_opts(&cwd, cli.shared_worktree || env_shared_worktree_enabled());
 
     match cli.subcmd {
         SubCmd::Clear => {
@@ -1281,5 +1369,48 @@ mod tests {
         let deleted = verify_state_drift(&state, &dir, &moved_ws);
         assert_eq!(deleted.drifted_facts[0].reason, "deleted");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_spawn_git_worktree_commondir_resolves_shared_baton_dir() {
+        let base = std::env::temp_dir().join(format!("ap_baton_wt_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let main_repo = base.join("main-repo");
+        let wt_meta = main_repo.join(".git").join("worktrees").join("w1");
+        let wt_dir = base.join("w1");
+        let wt_nested = wt_dir.join("src").join("pkg");
+        fs::create_dir_all(&wt_meta).unwrap();
+        fs::create_dir_all(&wt_nested).unwrap();
+        fs::write(wt_meta.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_meta.to_string_lossy().replace('\\', "/")),
+        )
+        .unwrap();
+
+        let resolved = resolve_git_common_root(&wt_nested).expect("must resolve linked worktree");
+        assert_eq!(
+            fs::canonicalize(&resolved).unwrap(),
+            fs::canonicalize(&main_repo).unwrap()
+        );
+        assert!(resolve_git_common_root(&main_repo).is_none());
+
+        // Automatically attaches when main repo already has `.baton/`
+        fs::create_dir_all(main_repo.join(".baton")).unwrap();
+        let auto_dir = baton_dir_with_opts(&wt_nested, false);
+        assert_eq!(
+            fs::canonicalize(&auto_dir).unwrap(),
+            fs::canonicalize(main_repo.join(".baton")).unwrap()
+        );
+
+        // Local `.baton/` takes precedence if created directly in worktree
+        fs::create_dir_all(wt_nested.join(".baton")).unwrap();
+        let local_dir = baton_dir_with_opts(&wt_nested, true);
+        assert_eq!(
+            fs::canonicalize(&local_dir).unwrap(),
+            fs::canonicalize(wt_nested.join(".baton")).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
